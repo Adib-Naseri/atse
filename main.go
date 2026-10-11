@@ -8,29 +8,18 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
 
-// ─────────────────────────────────────────────────────────────
-// Configuration
-// ─────────────────────────────────────────────────────────────
-
 const (
-	// ── CHANGE THIS. Use a long random string. ──
 	tunnelSecret = "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49"
-
-	// Public WebSocket path (what VLESS clients use)
 	publicWSPath = "/v1/orders/8472915360/current-location"
+	tunnelPath   = "/__tunnel/connect"
+	originHost   = "l73.ir"
+	originPath   = "/4efe288f028f"
 
-	// Internal tunnel path (what Cloudflare DO connects to)
-	tunnelPath = "/__tunnel/connect"
-
-	// Upstream xray origin (your real server)
-	originHost = "l73.ir"
-	originPath = "/4efe288f028f"
-
-	// Frame types
 	frameOpen  = 0x01
 	frameData  = 0x02
 	frameClose = 0x03
@@ -38,9 +27,23 @@ const (
 	framePong  = 0x05
 )
 
-// ─────────────────────────────────────────────────────────────
-// Global state
-// ─────────────────────────────────────────────────────────────
+// userConn wraps a user WebSocket with its own write mutex.
+type userConn struct {
+	ws *websocket.Conn
+	mu sync.Mutex
+}
+
+func (u *userConn) write(data []byte) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.ws.WriteMessage(websocket.BinaryMessage, data)
+}
+
+func (u *userConn) close() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.ws.Close()
+}
 
 var (
 	upgrader = websocket.Upgrader{
@@ -49,21 +52,18 @@ var (
 		WriteBufferSize: 32 * 1024,
 	}
 
-	tunnelMu     sync.RWMutex
-	tunnelConn   *websocket.Conn
-	tunnelActive bool
+	// Tunnel connection + its write mutex
+	tunnelMu      sync.RWMutex
+	tunnelConn    *websocket.Conn
+	tunnelWriteMu sync.Mutex
+	tunnelActive  bool
 
-	streamsMu sync.RWMutex
-	streams   = make(map[uint32]*websocket.Conn)
-
+	// User streams
+	streamsMu    sync.RWMutex
+	streams      = make(map[uint32]*userConn)
 	nextStreamID uint32 = 1
 	streamIDMu   sync.Mutex
 )
-
-// ─────────────────────────────────────────────────────────────
-// Frame encoding/decoding
-// Format: [1B type][4B streamID][4B payloadLen][N bytes payload]
-// ─────────────────────────────────────────────────────────────
 
 func encodeFrame(frameType byte, streamID uint32, payload []byte) []byte {
 	buf := make([]byte, 9+len(payload))
@@ -98,9 +98,25 @@ func allocStreamID() uint32 {
 	return id
 }
 
-// ─────────────────────────────────────────────────────────────
-// Entry point
-// ─────────────────────────────────────────────────────────────
+// tunnelWrite is the ONLY place we write to the tunnel.
+// It serializes writes with the mutex so no two goroutines race.
+func tunnelWrite(data []byte) error {
+	tunnelMu.RLock()
+	tc := tunnelConn
+	tunnelMu.RUnlock()
+	if tc == nil {
+		return errNoTunnel
+	}
+	tunnelWriteMu.Lock()
+	defer tunnelWriteMu.Unlock()
+	return tc.WriteMessage(websocket.BinaryMessage, data)
+}
+
+var errNoTunnel = &tunnelErr{"no active tunnel"}
+
+type tunnelErr struct{ s string }
+
+func (e *tunnelErr) Error() string { return e.s }
 
 func main() {
 	mux := http.NewServeMux()
@@ -116,7 +132,6 @@ func main() {
 	log.Printf("Tunnel server starting on %s", addr)
 	log.Printf("  Tunnel endpoint: %s", tunnelPath)
 	log.Printf("  Public WS path:  %s", publicWSPath)
-	log.Printf("  Origin:          wss://%s%s", originHost, originPath)
 
 	server := &http.Server{
 		Addr:         addr,
@@ -128,15 +143,10 @@ func main() {
 	log.Fatal(server.ListenAndServe())
 }
 
-// ─────────────────────────────────────────────────────────────
-// /__tunnel/connect — Cloudflare DO connects here
-// ─────────────────────────────────────────────────────────────
-
 func handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 	auth := r.Header.Get("Authorization")
-	expected := "Bearer " + tunnelSecret
-	if auth != expected {
-		log.Printf("Tunnel connect rejected: bad auth from %s", r.RemoteAddr)
+	if auth != "Bearer "+tunnelSecret {
+		log.Printf("Tunnel connect rejected: bad auth")
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -150,12 +160,19 @@ func handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 
 	tunnelMu.Lock()
 	if tunnelConn != nil {
-		tunnelConn.Close()
+		// Close old tunnel cleanly
+		old := tunnelConn
+		tunnelConn = nil
+		tunnelActive = false
+		tunnelMu.Unlock()
+		old.Close()
+		tunnelMu.Lock()
 	}
 	tunnelConn = conn
 	tunnelActive = true
 	tunnelMu.Unlock()
 
+	// When the tunnel dies, clean up all streams
 	defer func() {
 		tunnelMu.Lock()
 		if tunnelConn == conn {
@@ -165,7 +182,27 @@ func handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 		tunnelMu.Unlock()
 		conn.Close()
 		log.Printf("Tunnel disconnected from %s", r.RemoteAddr)
+		closeAllStreams()
 	}()
+
+	// Keepalive pings from us to the DO every 20s
+	// (so DO knows we're alive, and vice versa)
+	pingDone := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if err := tunnelWrite(encodeFrame(framePing, 0, nil)); err != nil {
+					return
+				}
+			case <-pingDone:
+				return
+			}
+		}
+	}()
+	defer close(pingDone)
 
 	for {
 		_, msg, err := conn.ReadMessage()
@@ -173,45 +210,30 @@ func handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 			log.Printf("Tunnel read error: %v", err)
 			return
 		}
-
 		frameType, streamID, payload, ok := decodeFrame(msg)
 		if !ok {
 			log.Printf("Tunnel: malformed frame (%d bytes)", len(msg))
 			continue
 		}
-
 		switch frameType {
 		case frameData:
 			streamsMu.RLock()
-			userConn, exists := streams[streamID]
+			u, exists := streams[streamID]
 			streamsMu.RUnlock()
 			if exists {
-				if err := userConn.WriteMessage(websocket.BinaryMessage, payload); err != nil {
-					log.Printf("Stream %d: write to user failed: %v", streamID, err)
+				if err := u.write(payload); err != nil {
 					closeStream(streamID)
 				}
 			}
-
 		case frameClose:
-			log.Printf("Stream %d: CLOSE from tunnel", streamID)
 			closeStream(streamID)
-
 		case framePong:
-
+			// fine
 		case framePing:
-			tunnelMu.RLock()
-			tc := tunnelConn
-			tunnelMu.RUnlock()
-			if tc != nil {
-				tc.WriteMessage(websocket.BinaryMessage, encodeFrame(framePong, 0, nil))
-			}
+			_ = tunnelWrite(encodeFrame(framePong, 0, nil))
 		}
 	}
 }
-
-// ─────────────────────────────────────────────────────────────
-// /v1/orders/.../current-location — VLESS clients connect here
-// ─────────────────────────────────────────────────────────────
 
 func handlePublicWS(w http.ResponseWriter, r *http.Request) {
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
@@ -224,41 +246,38 @@ func handlePublicWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Wait up to 5 seconds for the tunnel to come back if it just dropped
 	tunnelMu.RLock()
 	active := tunnelActive
 	tunnelMu.RUnlock()
 	if !active {
-		log.Printf("Public WS rejected: no active tunnel")
-		http.Error(w, "bad gateway", http.StatusBadGateway)
+		for i := 0; i < 50 && !active; i++ {
+			time.Sleep(100 * time.Millisecond)
+			tunnelMu.RLock()
+			active = tunnelActive
+			tunnelMu.RUnlock()
+		}
+	}
+	if !active {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
-	userConn, err := upgrader.Upgrade(w, r, nil)
+	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Printf("User WS upgrade failed: %v", err)
 		return
 	}
+	u := &userConn{ws: ws}
 
 	streamID := allocStreamID()
 	streamsMu.Lock()
-	streams[streamID] = userConn
+	streams[streamID] = u
 	streamsMu.Unlock()
 
 	log.Printf("Stream %d: opened (from %s)", streamID, r.RemoteAddr)
 
-	tunnelMu.RLock()
-	tc := tunnelConn
-	tunnelMu.RUnlock()
-	if tc == nil {
-		streamsMu.Lock()
-		delete(streams, streamID)
-		streamsMu.Unlock()
-		userConn.Close()
-		return
-	}
-
-	if err := tc.WriteMessage(websocket.BinaryMessage, encodeFrame(frameOpen, streamID, nil)); err != nil {
-		log.Printf("Stream %d: OPEN send failed: %v", streamID, err)
+	if err := tunnelWrite(encodeFrame(frameOpen, streamID, nil)); err != nil {
 		closeStream(streamID)
 		return
 	}
@@ -266,30 +285,15 @@ func handlePublicWS(w http.ResponseWriter, r *http.Request) {
 	defer closeStream(streamID)
 
 	for {
-		_, data, err := userConn.ReadMessage()
+		_, data, err := ws.ReadMessage()
 		if err != nil {
-			log.Printf("Stream %d: user read error: %v", streamID, err)
-			break
+			return
 		}
-
-		tunnelMu.RLock()
-		tc := tunnelConn
-		tunnelMu.RUnlock()
-		if tc == nil {
-			break
-		}
-
-		frame := encodeFrame(frameData, streamID, data)
-		if err := tc.WriteMessage(websocket.BinaryMessage, frame); err != nil {
-			log.Printf("Stream %d: tunnel write failed: %v", streamID, err)
-			break
+		if err := tunnelWrite(encodeFrame(frameData, streamID, data)); err != nil {
+			return
 		}
 	}
 }
-
-// ─────────────────────────────────────────────────────────────
-// Catch-all — 404 JSON (camouflage)
-// ─────────────────────────────────────────────────────────────
 
 func handleCatchAll(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -300,24 +304,25 @@ func handleCatchAll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// ─────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────
-
 func closeStream(streamID uint32) {
 	streamsMu.Lock()
-	conn, exists := streams[streamID]
+	u, exists := streams[streamID]
 	delete(streams, streamID)
 	streamsMu.Unlock()
-
-	if exists && conn != nil {
-		conn.Close()
+	if exists && u != nil {
+		u.close()
 	}
+	_ = tunnelWrite(encodeFrame(frameClose, streamID, nil))
+}
 
-	tunnelMu.RLock()
-	tc := tunnelConn
-	tunnelMu.RUnlock()
-	if tc != nil {
-		tc.WriteMessage(websocket.BinaryMessage, encodeFrame(frameClose, streamID, nil))
+func closeAllStreams() {
+	streamsMu.Lock()
+	all := streams
+	streams = make(map[uint32]*userConn)
+	streamsMu.Unlock()
+	for _, u := range all {
+		if u != nil {
+			u.close()
+		}
 	}
 }
