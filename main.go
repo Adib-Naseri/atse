@@ -17,14 +17,13 @@ const (
 	tunnelSecret = "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49"
 	publicWSPath = "/v1/orders/8472915360/current-location"
 	tunnelPath   = "/__tunnel/connect"
-	originHost   = "l73.ir"
-	originPath   = "/4efe288f028f"
 
 	frameOpen  = 0x01
 	frameData  = 0x02
 	frameClose = 0x03
 	framePing  = 0x04
 	framePong  = 0x05
+	frameBatch = 0x06
 )
 
 // userConn wraps a user WebSocket with its own write mutex.
@@ -52,13 +51,11 @@ var (
 		WriteBufferSize: 32 * 1024,
 	}
 
-	// Tunnel connection + its write mutex
 	tunnelMu      sync.RWMutex
 	tunnelConn    *websocket.Conn
 	tunnelWriteMu sync.Mutex
 	tunnelActive  bool
 
-	// User streams
 	streamsMu    sync.RWMutex
 	streams      = make(map[uint32]*userConn)
 	nextStreamID uint32 = 1
@@ -98,8 +95,7 @@ func allocStreamID() uint32 {
 	return id
 }
 
-// tunnelWrite is the ONLY place we write to the tunnel.
-// It serializes writes with the mutex so no two goroutines race.
+// tunnelWrite serializes writes to the tunnel connection.
 func tunnelWrite(data []byte) error {
 	tunnelMu.RLock()
 	tc := tunnelConn
@@ -160,7 +156,6 @@ func handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 
 	tunnelMu.Lock()
 	if tunnelConn != nil {
-		// Close old tunnel cleanly
 		old := tunnelConn
 		tunnelConn = nil
 		tunnelActive = false
@@ -172,7 +167,6 @@ func handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 	tunnelActive = true
 	tunnelMu.Unlock()
 
-	// When the tunnel dies, clean up all streams
 	defer func() {
 		tunnelMu.Lock()
 		if tunnelConn == conn {
@@ -185,8 +179,7 @@ func handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 		closeAllStreams()
 	}()
 
-	// Keepalive pings from us to the DO every 20s
-	// (so DO knows we're alive, and vice versa)
+	// Keepalive pings every 20s
 	pingDone := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(20 * time.Second)
@@ -225,12 +218,43 @@ func handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 					closeStream(streamID)
 				}
 			}
+
 		case frameClose:
 			closeStream(streamID)
+
 		case framePong:
-			// fine
+			// nothing
+
 		case framePing:
 			_ = tunnelWrite(encodeFrame(framePong, 0, nil))
+
+		case frameBatch:
+			// Payload is concatenated sub-frames. Unpack and process each.
+			buf := payload
+			for len(buf) >= 9 {
+				subType := buf[0]
+				subStreamID := binary.BigEndian.Uint32(buf[1:5])
+				subLen := binary.BigEndian.Uint32(buf[5:9])
+				if len(buf) < 9+int(subLen) {
+					break
+				}
+				subPayload := buf[9 : 9+subLen]
+
+				switch subType {
+				case frameData:
+					streamsMu.RLock()
+					u, exists := streams[subStreamID]
+					streamsMu.RUnlock()
+					if exists {
+						_ = u.write(subPayload)
+					}
+				case frameClose:
+					closeStream(subStreamID)
+				case framePong:
+					// nothing
+				}
+				buf = buf[9+subLen:]
+			}
 		}
 	}
 }
@@ -246,7 +270,7 @@ func handlePublicWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Wait up to 5 seconds for the tunnel to come back if it just dropped
+	// Wait up to 5s for tunnel to come back if it just dropped
 	tunnelMu.RLock()
 	active := tunnelActive
 	tunnelMu.RUnlock()
