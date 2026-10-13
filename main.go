@@ -1,13 +1,15 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -18,273 +20,415 @@ const (
 	publicWSPath = "/v1/orders/8472915360/current-location"
 	tunnelPath   = "/__tunnel/connect"
 
-	frameOpen  = 0x01
-	frameData  = 0x02
-	frameClose = 0x03
-	framePing  = 0x04
-	framePong  = 0x05
-	frameBatch = 0x06
+	frameOpen  byte = 1
+	frameData  byte = 2
+	frameClose byte = 3
+	framePing  byte = 4
+	framePong  byte = 5
+	frameReady byte = 7
+
+	maxPayload          = 2 * 1024 * 1024
+	maxStreams          = 128
+	maxStreamQueueBytes = 4 * 1024 * 1024
+	maxTunnelQueueBytes = 16 * 1024 * 1024
+	writeTimeout        = 10 * time.Second
 )
 
-// userConn wraps a user WebSocket with its own write mutex.
-type userConn struct {
-	ws *websocket.Conn
-	mu sync.Mutex
+var errClosed = errors.New("tunnel or stream closed")
+
+var upgrader = websocket.Upgrader{
+	ReadBufferSize:   32 * 1024,
+	WriteBufferSize:  32 * 1024,
+	HandshakeTimeout: 10 * time.Second,
+	CheckOrigin: func(_ *http.Request) bool {
+		return true
+	},
 }
 
-func (u *userConn) write(data []byte) error {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	return u.ws.WriteMessage(websocket.BinaryMessage, data)
+func encodeFrame(kind byte, id uint32, payload []byte) []byte {
+	data := make([]byte, 9+len(payload))
+	data[0] = kind
+	binary.BigEndian.PutUint32(data[1:5], id)
+	binary.BigEndian.PutUint32(data[5:9], uint32(len(payload)))
+	copy(data[9:], payload)
+	return data
 }
 
-func (u *userConn) close() {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.ws.Close()
-}
-
-var (
-	upgrader = websocket.Upgrader{
-		CheckOrigin:     func(r *http.Request) bool { return true },
-		ReadBufferSize:  32 * 1024,
-		WriteBufferSize: 32 * 1024,
-	}
-
-	tunnelMu      sync.RWMutex
-	tunnelConn    *websocket.Conn
-	tunnelWriteMu sync.Mutex
-	tunnelActive  bool
-
-	streamsMu    sync.RWMutex
-	streams      = make(map[uint32]*userConn)
-	nextStreamID uint32 = 1
-	streamIDMu   sync.Mutex
-)
-
-func encodeFrame(frameType byte, streamID uint32, payload []byte) []byte {
-	buf := make([]byte, 9+len(payload))
-	buf[0] = frameType
-	binary.BigEndian.PutUint32(buf[1:5], streamID)
-	binary.BigEndian.PutUint32(buf[5:9], uint32(len(payload)))
-	copy(buf[9:], payload)
-	return buf
-}
-
-func decodeFrame(msg []byte) (byte, uint32, []byte, bool) {
-	if len(msg) < 9 {
+func decodeFrame(data []byte) (byte, uint32, []byte, bool) {
+	if len(data) < 9 ||
+		len(data)-9 > maxPayload ||
+		uint64(binary.BigEndian.Uint32(data[5:9])) != uint64(len(data)-9) {
 		return 0, 0, nil, false
 	}
-	frameType := msg[0]
-	streamID := binary.BigEndian.Uint32(msg[1:5])
-	payloadLen := binary.BigEndian.Uint32(msg[5:9])
-	if uint32(len(msg)-9) != payloadLen {
-		return 0, 0, nil, false
-	}
-	return frameType, streamID, msg[9:], true
-}
 
-func allocStreamID() uint32 {
-	streamIDMu.Lock()
-	defer streamIDMu.Unlock()
-	id := nextStreamID
-	nextStreamID++
-	if nextStreamID == 0 {
-		nextStreamID = 1
-	}
-	return id
-}
+	kind := data[0]
+	id := binary.BigEndian.Uint32(data[1:5])
 
-// tunnelWrite serializes writes to the tunnel connection.
-func tunnelWrite(data []byte) error {
-	tunnelMu.RLock()
-	tc := tunnelConn
-	tunnelMu.RUnlock()
-	if tc == nil {
-		return errNoTunnel
-	}
-	tunnelWriteMu.Lock()
-	defer tunnelWriteMu.Unlock()
-	return tc.WriteMessage(websocket.BinaryMessage, data)
-}
-
-var errNoTunnel = &tunnelErr{"no active tunnel"}
-
-type tunnelErr struct{ s string }
-
-func (e *tunnelErr) Error() string { return e.s }
-
-func main() {
-	mux := http.NewServeMux()
-	mux.HandleFunc(tunnelPath, handleTunnelConnect)
-	mux.HandleFunc(publicWSPath, handlePublicWS)
-	mux.HandleFunc("/", handleCatchAll)
-
-	addr := ":80"
-	if port := os.Getenv("PORT"); port != "" {
-		addr = ":" + port
-	}
-
-	log.Printf("Tunnel server starting on %s", addr)
-	log.Printf("  Tunnel endpoint: %s", tunnelPath)
-	log.Printf("  Public WS path:  %s", publicWSPath)
-
-	server := &http.Server{
-		Addr:         addr,
-		Handler:      mux,
-		ReadTimeout:  0,
-		WriteTimeout: 0,
-		IdleTimeout:  0,
-	}
-	log.Fatal(server.ListenAndServe())
-}
-
-func handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
-	auth := r.Header.Get("Authorization")
-	if auth != "Bearer "+tunnelSecret {
-		log.Printf("Tunnel connect rejected: bad auth")
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	conn, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		log.Printf("Tunnel upgrade failed: %v", err)
-		return
-	}
-	log.Printf("Tunnel connected from %s", r.RemoteAddr)
-
-	tunnelMu.Lock()
-	if tunnelConn != nil {
-		old := tunnelConn
-		tunnelConn = nil
-		tunnelActive = false
-		tunnelMu.Unlock()
-		old.Close()
-		tunnelMu.Lock()
-	}
-	tunnelConn = conn
-	tunnelActive = true
-	tunnelMu.Unlock()
-
-	defer func() {
-		tunnelMu.Lock()
-		if tunnelConn == conn {
-			tunnelConn = nil
-			tunnelActive = false
+	switch kind {
+	case frameOpen, frameData, frameClose, frameReady:
+		if id == 0 {
+			return 0, 0, nil, false
 		}
-		tunnelMu.Unlock()
-		conn.Close()
-		log.Printf("Tunnel disconnected from %s", r.RemoteAddr)
-		closeAllStreams()
-	}()
+	case framePing, framePong:
+		if id != 0 {
+			return 0, 0, nil, false
+		}
+	default:
+		return 0, 0, nil, false
+	}
 
-	// Keepalive pings every 20s
-	pingDone := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(20 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				if err := tunnelWrite(encodeFrame(framePing, 0, nil)); err != nil {
-					return
-				}
-			case <-pingDone:
+	if kind != frameData && len(data) != 9 {
+		return 0, 0, nil, false
+	}
+
+	return kind, id, data[9:], true
+}
+
+type stream struct {
+	id          uint32
+	ws          *websocket.Conn
+	ready       chan struct{}
+	done        chan struct{}
+	queue       chan []byte
+	queuedBytes int
+	readyOnce   sync.Once
+	stopOnce    sync.Once
+}
+
+func (s *stream) stop() {
+	s.stopOnce.Do(func() {
+		close(s.done)
+		_ = s.ws.Close()
+	})
+}
+
+type tunnel struct {
+	app           *application
+	ws            *websocket.Conn
+	done          chan struct{}
+	stopOnce      sync.Once
+	writeMu       sync.Mutex
+	mu            sync.Mutex
+	streams       map[uint32]*stream
+	nextID        uint32
+	queuedBytes   int
+	framesIn      atomic.Uint64
+	framesOut     atomic.Uint64
+	unknownCloses atomic.Uint64
+}
+
+type application struct {
+	secret  string
+	mu      sync.RWMutex
+	current *tunnel
+}
+
+func (a *application) getTunnel() *tunnel {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.current
+}
+
+func (t *tunnel) shutdown() {
+	t.stopOnce.Do(func() {
+		close(t.done)
+		_ = t.ws.Close()
+
+		a := t.app
+		a.mu.Lock()
+		if a.current == t {
+			a.current = nil
+		}
+		a.mu.Unlock()
+
+		t.mu.Lock()
+		all := t.streams
+		t.streams = make(map[uint32]*stream)
+		t.queuedBytes = 0
+		t.mu.Unlock()
+
+		// Only close streams belonging to this tunnel.
+		for _, s := range all {
+			s.stop()
+		}
+	})
+}
+
+func (t *tunnel) write(kind byte, id uint32, payload []byte) error {
+	t.writeMu.Lock()
+
+	select {
+	case <-t.done:
+		t.writeMu.Unlock()
+		return errClosed
+	default:
+	}
+
+	err := t.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err == nil {
+		err = t.ws.WriteMessage(
+			websocket.BinaryMessage,
+			encodeFrame(kind, id, payload),
+		)
+	}
+
+	t.writeMu.Unlock()
+
+	if err != nil {
+		t.shutdown()
+	} else {
+		t.framesOut.Add(1)
+	}
+
+	return err
+}
+
+func (t *tunnel) addStream(ws *websocket.Conn) *stream {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	select {
+	case <-t.done:
+		return nil
+	default:
+	}
+
+	if len(t.streams) >= maxStreams {
+		return nil
+	}
+
+	for {
+		t.nextID++
+		if t.nextID != 0 && t.streams[t.nextID] == nil {
+			break
+		}
+	}
+
+	s := &stream{
+		id:    t.nextID,
+		ws:    ws,
+		ready: make(chan struct{}),
+		done:  make(chan struct{}),
+		queue: make(chan []byte, 64),
+	}
+
+	t.streams[s.id] = s
+	return s
+}
+
+func (t *tunnel) closeStream(id uint32, notify bool) {
+	t.mu.Lock()
+
+	s := t.streams[id]
+	if s != nil {
+		delete(t.streams, id)
+		t.queuedBytes -= s.queuedBytes
+		s.queuedBytes = 0
+	}
+
+	t.mu.Unlock()
+
+	// Unknown or already-closed streams never produce another CLOSE.
+	if s == nil {
+		return
+	}
+
+	s.stop()
+
+	if notify {
+		_ = t.write(frameClose, id, nil)
+	}
+}
+
+// A slow user must not block the shared tunnel reader.
+func (t *tunnel) enqueue(id uint32, payload []byte) {
+	t.mu.Lock()
+
+	s := t.streams[id]
+	if s == nil {
+		t.mu.Unlock()
+		return
+	}
+
+	queued := false
+
+	if s.queuedBytes+len(payload) <= maxStreamQueueBytes &&
+		t.queuedBytes+len(payload) <= maxTunnelQueueBytes {
+		select {
+		case s.queue <- payload:
+			s.queuedBytes += len(payload)
+			t.queuedBytes += len(payload)
+			queued = true
+		default:
+		}
+	}
+
+	t.mu.Unlock()
+
+	if !queued {
+		t.closeStream(id, true)
+	}
+}
+
+func (t *tunnel) userWriter(s *stream) {
+	for {
+		select {
+		case <-s.done:
+			return
+
+		case payload := <-s.queue:
+			t.mu.Lock()
+
+			if t.streams[s.id] != s {
+				t.mu.Unlock()
+				return
+			}
+
+			s.queuedBytes -= len(payload)
+			t.queuedBytes -= len(payload)
+			t.mu.Unlock()
+
+			err := s.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if err == nil {
+				err = s.ws.WriteMessage(websocket.BinaryMessage, payload)
+			}
+
+			if err != nil {
+				t.closeStream(s.id, true)
 				return
 			}
 		}
+	}
+}
+
+func (t *tunnel) run() {
+	defer t.shutdown()
+
+	t.ws.SetReadLimit(maxPayload + 9)
+	_ = t.ws.SetReadDeadline(time.Now().Add(70 * time.Second))
+
+	t.ws.SetPongHandler(func(string) error {
+		return t.ws.SetReadDeadline(time.Now().Add(70 * time.Second))
+	})
+
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-t.done:
+				return
+
+			case <-ticker.C:
+				// Native WebSocket ping, not an application DATA message.
+				err := t.ws.WriteControl(
+					websocket.PingMessage,
+					nil,
+					time.Now().Add(writeTimeout),
+				)
+				if err != nil {
+					t.shutdown()
+					return
+				}
+			}
+		}
 	}()
-	defer close(pingDone)
 
 	for {
-		_, msg, err := conn.ReadMessage()
+		messageType, data, err := t.ws.ReadMessage()
 		if err != nil {
-			log.Printf("Tunnel read error: %v", err)
 			return
 		}
-		frameType, streamID, payload, ok := decodeFrame(msg)
-		if !ok {
-			log.Printf("Tunnel: malformed frame (%d bytes)", len(msg))
-			continue
+		if messageType != websocket.BinaryMessage {
+			return
 		}
-		switch frameType {
+
+		kind, id, payload, ok := decodeFrame(data)
+		if !ok {
+			return
+		}
+
+		t.framesIn.Add(1)
+
+		switch kind {
 		case frameData:
-			streamsMu.RLock()
-			u, exists := streams[streamID]
-			streamsMu.RUnlock()
-			if exists {
-				if err := u.write(payload); err != nil {
-					closeStream(streamID)
-				}
+			t.enqueue(id, payload)
+
+		case frameReady:
+			t.mu.Lock()
+			s := t.streams[id]
+			t.mu.Unlock()
+
+			if s != nil {
+				s.readyOnce.Do(func() {
+					close(s.ready)
+				})
 			}
 
 		case frameClose:
-			closeStream(streamID)
+			t.mu.Lock()
+			_, exists := t.streams[id]
+			t.mu.Unlock()
 
-		case framePong:
-			// nothing
+			if !exists {
+				t.unknownCloses.Add(1)
+			}
+
+			// Never echo a remote CLOSE.
+			t.closeStream(id, false)
 
 		case framePing:
-			_ = tunnelWrite(encodeFrame(framePong, 0, nil))
-
-		case frameBatch:
-			// Payload is concatenated sub-frames. Unpack and process each.
-			buf := payload
-			for len(buf) >= 9 {
-				subType := buf[0]
-				subStreamID := binary.BigEndian.Uint32(buf[1:5])
-				subLen := binary.BigEndian.Uint32(buf[5:9])
-				if len(buf) < 9+int(subLen) {
-					break
-				}
-				subPayload := buf[9 : 9+subLen]
-
-				switch subType {
-				case frameData:
-					streamsMu.RLock()
-					u, exists := streams[subStreamID]
-					streamsMu.RUnlock()
-					if exists {
-						_ = u.write(subPayload)
-					}
-				case frameClose:
-					closeStream(subStreamID)
-				case framePong:
-					// nothing
-				}
-				buf = buf[9+subLen:]
+			if err := t.write(framePong, 0, nil); err != nil {
+				return
 			}
+
+		case framePong:
+			// Nothing to do.
+
+		default:
+			return
 		}
 	}
 }
 
-func handlePublicWS(w http.ResponseWriter, r *http.Request) {
-	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		json.NewEncoder(w).Encode(map[string]string{
-			"error":   "unauthorized",
-			"message": "Missing or invalid access token",
-		})
+func (a *application) authorized(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actual := []byte(r.Header.Get("Authorization"))
+		expected := []byte("Bearer " + a.secret)
+
+		if subtle.ConstantTimeCompare(actual, expected) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		next(w, r)
+	}
+}
+
+func requireWS(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodGet || !websocket.IsWebSocketUpgrade(r) {
+		http.Error(
+			w,
+			"websocket upgrade required",
+			http.StatusUpgradeRequired,
+		)
+		return false
+	}
+	return true
+}
+
+func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
+	if !requireWS(w, r) {
 		return
 	}
 
-	// Wait up to 5s for tunnel to come back if it just dropped
-	tunnelMu.RLock()
-	active := tunnelActive
-	tunnelMu.RUnlock()
-	if !active {
-		for i := 0; i < 50 && !active; i++ {
-			time.Sleep(100 * time.Millisecond)
-			tunnelMu.RLock()
-			active = tunnelActive
-			tunnelMu.RUnlock()
-		}
-	}
-	if !active {
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+	if r.Header.Get("X-Tunnel-Version") != "2" {
+		http.Error(
+			w,
+			"deploy the v2 Worker and Go relay together",
+			http.StatusConflict,
+		)
 		return
 	}
 
@@ -292,61 +436,161 @@ func handlePublicWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	u := &userConn{ws: ws}
 
-	streamID := allocStreamID()
-	streamsMu.Lock()
-	streams[streamID] = u
-	streamsMu.Unlock()
+	t := &tunnel{
+		app:     a,
+		ws:      ws,
+		done:    make(chan struct{}),
+		streams: make(map[uint32]*stream),
+	}
 
-	log.Printf("Stream %d: opened (from %s)", streamID, r.RemoteAddr)
+	a.mu.Lock()
+	old := a.current
+	a.current = t
+	a.mu.Unlock()
 
-	if err := tunnelWrite(encodeFrame(frameOpen, streamID, nil)); err != nil {
-		closeStream(streamID)
+	if old != nil {
+		old.shutdown()
+	}
+
+	log.Print("Tunnel connected (v2)")
+	t.run()
+	log.Print("Tunnel disconnected (v2)")
+}
+
+func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
+	if !requireWS(w, r) {
 		return
 	}
 
-	defer closeStream(streamID)
+	t := a.getTunnel()
+	if t == nil {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "tunnel unavailable", http.StatusServiceUnavailable)
+		return
+	}
 
+	ws, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+
+	ws.SetReadLimit(maxPayload)
+
+	s := t.addStream(ws)
+	if s == nil {
+		_ = ws.Close()
+		return
+	}
+
+	defer t.closeStream(s.id, true)
+	go t.userWriter(s)
+
+	if err := t.write(frameOpen, s.id, nil); err != nil {
+		return
+	}
+
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case <-s.ready:
+	case <-s.done:
+		return
+	case <-timer.C:
+		return
+	}
+
+	// Do not read client payload until the origin is connected.
 	for {
-		_, data, err := ws.ReadMessage()
-		if err != nil {
+		kind, data, err := ws.ReadMessage()
+		if err != nil || kind != websocket.BinaryMessage {
 			return
 		}
-		if err := tunnelWrite(encodeFrame(frameData, streamID, data)); err != nil {
+
+		select {
+		case <-s.done:
+			return
+		default:
+		}
+
+		if err := t.write(frameData, s.id, data); err != nil {
 			return
 		}
 	}
 }
 
-func handleCatchAll(w http.ResponseWriter, r *http.Request) {
+func (a *application) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	result := map[string]any{
+		"version": 2,
+		"tunnel":  "disconnected",
+		"streams": 0,
+	}
+
+	if t := a.getTunnel(); t != nil {
+		t.mu.Lock()
+		result["streams"] = len(t.streams)
+		result["queuedBytes"] = t.queuedBytes
+		t.mu.Unlock()
+
+		result["tunnel"] = "connected"
+		result["framesIn"] = t.framesIn.Load()
+		result["framesOut"] = t.framesOut.Load()
+		result["unknownCloses"] = t.unknownCloses.Load()
+	}
+
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusNotFound)
-	json.NewEncoder(w).Encode(map[string]string{
-		"error":   "not_found",
-		"message": "The requested resource was not found",
-	})
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(result)
 }
 
-func closeStream(streamID uint32) {
-	streamsMu.Lock()
-	u, exists := streams[streamID]
-	delete(streams, streamID)
-	streamsMu.Unlock()
-	if exists && u != nil {
-		u.close()
-	}
-	_ = tunnelWrite(encodeFrame(frameClose, streamID, nil))
-}
+func (a *application) handler() http.Handler {
+	mux := http.NewServeMux()
 
-func closeAllStreams() {
-	streamsMu.Lock()
-	all := streams
-	streams = make(map[uint32]*userConn)
-	streamsMu.Unlock()
-	for _, u := range all {
-		if u != nil {
-			u.close()
+	mux.HandleFunc(tunnelPath, a.authorized(a.handleTunnel))
+	mux.HandleFunc(publicWSPath, a.handlePublic)
+	mux.HandleFunc("/__tunnel/health", a.authorized(a.handleHealth))
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" && r.Method == http.MethodGet {
+			_, _ = w.Write([]byte("ok\n"))
+			return
 		}
+		http.NotFound(w, r)
+	})
+
+	return mux
+}
+
+func main() {
+	// The existing secret is built in. An override is optional.
+	secret := os.Getenv("TUNNEL_SECRET")
+	if secret == "" {
+		secret = tunnelSecret
 	}
+
+	if len(secret) < 32 {
+		log.Fatal("Tunnel secret must contain at least 32 characters")
+	}
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "80"
+	}
+
+	server := &http.Server{
+		Addr:              ":" + port,
+		Handler:           (&application{secret: secret}).handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       65 * time.Second,
+		MaxHeaderBytes:    16 * 1024,
+	}
+
+	log.Printf(
+		"v2 reverse relay on %s; public path %s",
+		server.Addr,
+		publicWSPath,
+	)
+
+	log.Fatal(server.ListenAndServe())
 }
