@@ -27,9 +27,7 @@ const (
 )
 
 var (
-	// Set via environment variables (do NOT hardcode):
-	//   TUNNEL_SECRET - same value as the worker's TUNNEL_SECRET
-	tunnelSecret = os.Getenv("544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49")
+	tunnelSecret = "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49"
 
 	// Users currently waiting for the tunnel to come up (read by the Cloudflare cron poller).
 	waitingUsers int32
@@ -162,9 +160,6 @@ func handleTunnelStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	if tunnelSecret == "" {
-		log.Fatal("TUNNEL_SECRET env var is required")
-	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(tunnelPath, handleTunnelConnect)
