@@ -8,13 +8,13 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
 const (
-	tunnelSecret = "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49"
 	publicWSPath = "/v1/orders/8472915360/current-location"
 	tunnelPath   = "/__tunnel/connect"
 
@@ -24,6 +24,15 @@ const (
 	framePing  = 0x04
 	framePong  = 0x05
 	frameBatch = 0x06
+)
+
+var (
+	// Set via environment variables (do NOT hardcode):
+	//   TUNNEL_SECRET - same value as the worker's TUNNEL_SECRET
+	tunnelSecret = os.Getenv("544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49")
+
+	// Users currently waiting for the tunnel to come up (read by the Cloudflare cron poller).
+	waitingUsers int32
 )
 
 // userConn wraps a user WebSocket with its own write mutex.
@@ -114,9 +123,52 @@ type tunnelErr struct{ s string }
 
 func (e *tunnelErr) Error() string { return e.s }
 
+func isTunnelActive() bool {
+	tunnelMu.RLock()
+	defer tunnelMu.RUnlock()
+	return tunnelActive
+}
+
+// waitForTunnel blocks while the Cloudflare cron poller notices us (via /__tunnel/status)
+// and connects the tunnel. We cannot call Cloudflare ourselves.
+func waitForTunnel(timeout time.Duration) bool {
+	if isTunnelActive() {
+		return true
+	}
+	atomic.AddInt32(&waitingUsers, 1)
+	defer atomic.AddInt32(&waitingUsers, -1)
+
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if isTunnelActive() {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return isTunnelActive()
+}
+
+// handleTunnelStatus is polled by the Cloudflare worker (authenticated).
+func handleTunnelStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer "+tunnelSecret {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"waiting": atomic.LoadInt32(&waitingUsers),
+		"tunnel":  isTunnelActive(),
+	})
+}
+
 func main() {
+	if tunnelSecret == "" {
+		log.Fatal("TUNNEL_SECRET env var is required")
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc(tunnelPath, handleTunnelConnect)
+	mux.HandleFunc("/__tunnel/status", handleTunnelStatus)
 	mux.HandleFunc(publicWSPath, handlePublicWS)
 	mux.HandleFunc("/", handleCatchAll)
 
@@ -215,12 +267,13 @@ func handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 			streamsMu.RUnlock()
 			if exists {
 				if err := u.write(payload); err != nil {
-					closeStream(streamID)
+					closeStream(streamID, true)
 				}
 			}
 
 		case frameClose:
-			closeStream(streamID)
+			// Worker already closed its side: don't echo CLOSE back.
+			closeStream(streamID, false)
 
 		case framePong:
 			// nothing
@@ -229,7 +282,6 @@ func handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 			_ = tunnelWrite(encodeFrame(framePong, 0, nil))
 
 		case frameBatch:
-			// Payload is concatenated sub-frames. Unpack and process each.
 			buf := payload
 			for len(buf) >= 9 {
 				subType := buf[0]
@@ -249,7 +301,7 @@ func handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 						_ = u.write(subPayload)
 					}
 				case frameClose:
-					closeStream(subStreamID)
+					closeStream(subStreamID, false)
 				case framePong:
 					// nothing
 				}
@@ -270,20 +322,9 @@ func handlePublicWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Wait up to 5s for tunnel to come back if it just dropped
-	tunnelMu.RLock()
-	active := tunnelActive
-	tunnelMu.RUnlock()
-	if !active {
-		for i := 0; i < 50 && !active; i++ {
-			time.Sleep(100 * time.Millisecond)
-			tunnelMu.RLock()
-			active = tunnelActive
-			tunnelMu.RUnlock()
-		}
-	}
-	if !active {
-		w.Header().Set("Retry-After", "1")
+	// Tunnel may be asleep. Cloudflare polls /__tunnel/status and will connect it.
+	if !waitForTunnel(30 * time.Second) {
+		w.Header().Set("Retry-After", "2")
 		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -302,11 +343,11 @@ func handlePublicWS(w http.ResponseWriter, r *http.Request) {
 	log.Printf("Stream %d: opened (from %s)", streamID, r.RemoteAddr)
 
 	if err := tunnelWrite(encodeFrame(frameOpen, streamID, nil)); err != nil {
-		closeStream(streamID)
+		closeStream(streamID, true)
 		return
 	}
 
-	defer closeStream(streamID)
+	defer closeStream(streamID, true)
 
 	for {
 		_, data, err := ws.ReadMessage()
@@ -328,15 +369,23 @@ func handleCatchAll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func closeStream(streamID uint32) {
+// closeStream removes the stream and closes the user socket.
+// notify=true sends CLOSE to the worker, but only if the stream still existed,
+// so a CLOSE received from the worker is never echoed back.
+func closeStream(streamID uint32, notify bool) {
 	streamsMu.Lock()
 	u, exists := streams[streamID]
 	delete(streams, streamID)
 	streamsMu.Unlock()
-	if exists && u != nil {
+	if !exists {
+		return
+	}
+	if u != nil {
 		u.close()
 	}
-	_ = tunnelWrite(encodeFrame(frameClose, streamID, nil))
+	if notify {
+		_ = tunnelWrite(encodeFrame(frameClose, streamID, nil))
+	}
 }
 
 func closeAllStreams() {
