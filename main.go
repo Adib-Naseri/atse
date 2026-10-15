@@ -564,11 +564,8 @@ func (a *application) handler() http.Handler {
 
 func main() {
 	// The existing secret is built in. An override is optional.
-	secret := os.Getenv("TUNNEL_SECRET")
-	if secret == "" {
-		secret = tunnelSecret
-	}
-
+	secret := tunnelSecret
+	
 	if len(secret) < 32 {
 		log.Fatal("Tunnel secret must contain at least 32 characters")
 	}
