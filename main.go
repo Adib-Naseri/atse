@@ -16,7 +16,6 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -558,13 +557,12 @@ func (a *application) generatorAllowed(r *http.Request) bool {
 	return true
 }
 
-func sameGeneratorOrigin(r *http.Request) bool {
-	raw := r.Header.Get("Origin")
-	if raw == "" {
-		return true
-	}
-	u, err := url.Parse(raw)
-	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && strings.EqualFold(u.Host, r.Host) && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
+func generatorRequestAllowed(r *http.Request) bool {
+	// Browser metadata is based on the public URL and survives TLS termination.
+	// No session cookie is used; requests without this header still need the
+	// hardcoded password in the POST body.
+	site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	return site == "" || site == "same-origin" || site == "none"
 }
 
 func (a *application) renderGenerator(w http.ResponseWriter, status int, data generatorPageData) {
@@ -587,7 +585,7 @@ func (a *application) handleGenerator(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		a.renderGenerator(w, http.StatusOK, generatorPageData{})
 	case http.MethodPost:
-		if !sameGeneratorOrigin(r) || r.URL.RawQuery != "" {
+		if !generatorRequestAllowed(r) {
 			http.Error(w, "request rejected", http.StatusForbidden)
 			return
 		}
