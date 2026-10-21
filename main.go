@@ -35,7 +35,7 @@ const (
 
 	publicPathPrefix = "/v1/orders/"
 	publicPathSuffix = "/current-location"
-	tunnelPath       = "/__tunnel/connect"
+	tunnelPath       = "/__current/location"
 
 	frameOpen  byte = 1
 	frameData  byte = 2
@@ -512,15 +512,15 @@ var generatorPage = template.Must(template.New("generator").Parse(`<!doctype htm
 <style>
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f3f5f1;color:#20332b;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;padding:20px}.card{width:min(100%,510px);background:#fff;border:1px solid #dfe5dc;border-radius:14px;padding:30px;box-shadow:0 12px 40px #20332b0d}h1{font-size:25px;margin:0 0 5px}p{color:#68776c;font-size:13px}.field{display:block;margin:18px 0 0;font-size:13px;font-weight:600}.field input,.field textarea{display:block;width:100%;margin-top:7px;padding:11px 12px;border:1px solid #d5ddd3;border-radius:8px;font:14px system-ui;color:#20332b;background:#fff}.field textarea{resize:vertical;min-height:75px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;word-break:break-all}.button{margin-top:20px;border:0;border-radius:8px;padding:11px 16px;background:#243d32;color:white;font:600 14px system-ui;cursor:pointer}.button:hover{background:#355442}.error{padding:10px 12px;border:1px solid #edcfc8;border-radius:8px;background:#fff2ee;color:#a14c40}.note{margin:20px 0 0;border-top:1px solid #edf0e9;padding-top:15px;font-size:12px}.small{font-size:11px;color:#879187}
 </style></head><body><main class="card">
-<h1>ATSE path generator</h1><p>Generate a signed VLESS path for an Xray username.</p>
+<h1>ATSE path generator</h1><p>Generate a signed username.</p>
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 <form method="post" action="/gen" autocomplete="off">
-<label class="field">Xray username<input name="username" required maxlength="32" pattern="[A-Za-z0-9._-]{1,32}" value="{{.Username}}" autocomplete="off"></label>
+<label class="field">username<input name="username" required maxlength="32" pattern="[A-Za-z0-9._-]{1,32}" value="{{.Username}}" autocomplete="off"></label>
 <label class="field">Generator password<input name="password" type="password" required maxlength="128" autocomplete="off"></label>
 <button class="button" type="submit">Generate path</button>
 </form>
 {{if .Path}}<label class="field">Generated path<textarea readonly>{{.Path}}</textarea></label><p class="small">Select and copy the complete path into that user's VLESS WebSocket path.</p>{{end}}
-<p class="note">Keep generated paths private: each path grants access to its selected Xray user. The username query is added by the Worker and is not part of the client path.</p>
+<p class="note">Keep generated paths private.</p>
 </main></body></html>`))
 
 var generatorPasswordHash = sha256.Sum256([]byte(generatorPassword))
