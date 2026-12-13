@@ -33,30 +33,37 @@ const (
 	maxPayload = 2 * 1024 * 1024
 	maxStreams = 128
 
-	// Per-stream / per-tunnel memory caps for data waiting to reach a user.
-	// There is no end-to-end backpressure (Workers WebSockets cannot pause
-	// their origin), so these are the only brake. They were 4 MB / 16 MB,
-	// which killed fast downloads to slower clients.
+	// Memory caps for data waiting to reach a user. There is no end-to-end
+	// backpressure (Workers WebSockets cannot pause their origin), so these
+	// are the only brake.
 	maxStreamQueueBytes = 8 * 1024 * 1024
 	maxTunnelQueueBytes = 48 * 1024 * 1024
 
-	// Upload messages larger than this are split so one heavy stream cannot
-	// hold the shared tunnel write lock for long (head-of-line blocking).
+	// Uploads larger than this are split so one heavy stream cannot hold the
+	// shared tunnel write lock for long.
 	maxUploadChunk = 32 * 1024
 
-	// Small queued download messages are merged into one WebSocket message up
-	// to this size (fewer syscalls and frames). Set to 0 to disable merging.
-	maxBatchBytes = 64 * 1024
+	// Merging several queued download messages into one WebSocket message.
+	// 0 = off (default): every origin message is forwarded as its own message,
+	// exactly like the original relay. Raise to e.g. 64*1024 to enable.
+	maxBatchBytes = 0
 
 	writeTimeout   = 10 * time.Second
 	readyTimeout   = 15 * time.Second
 	tunnelWaitTime = 3 * time.Second // hold new users briefly during a reconnect
 
+	// When the origin closes a stream, queued data is flushed to the user
+	// first. This is the longest we wait for a stuck user.
+	drainTimeout = 20 * time.Second
+
 	tunnelPingEvery   = 20 * time.Second
 	tunnelReadTimeout = 75 * time.Second
 
+	// User sockets get keepalive pings (keeps NATs/CDNs from dropping idle
+	// connections) but are only reaped after a very long silence, so a client
+	// that never answers pings is not killed while idle.
 	userPingEvery   = 30 * time.Second
-	userReadTimeout = 100 * time.Second
+	userReadTimeout = 10 * time.Minute
 
 	deadlineRefresh = time.Second
 )
@@ -117,23 +124,32 @@ type stream struct {
 	ws     *websocket.Conn
 	ready  chan struct{}
 	done   chan struct{}
-	notify chan struct{} // capacity 1: "queue has data"
+	notify chan struct{} // capacity 1: "queue has data / state changed"
 
 	// Guarded by tunnel.mu.
 	queue       [][]byte
 	queuedBytes int
+	closing     bool // origin/tunnel finished: flush the queue, then close
+
+	remoteClosed atomic.Bool
 
 	readyOnce sync.Once
 	stopOnce  sync.Once
 }
 
+func (s *stream) wake() {
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+}
+
+// stop closes the user's socket immediately (after a polite close frame).
 func (s *stream) stop() {
 	s.stopOnce.Do(func() {
 		close(s.done)
 
-		// Send a proper close frame so clients see a clean end instead of a
-		// connection reset. Done in a goroutine so a stuck peer can never
-		// block the caller (the tunnel reader, shutdown, ...).
+		// Done in a goroutine so a stuck peer can never block the caller.
 		go func() {
 			_ = s.ws.WriteControl(
 				websocket.CloseMessage,
@@ -146,9 +162,10 @@ func (s *stream) stop() {
 }
 
 type tunnel struct {
-	app    *application
-	ws     *websocket.Conn
-	since  time.Time
+	app   *application
+	ws    *websocket.Conn
+	since time.Time
+
 	done   chan struct{}
 	stopOn sync.Once
 
@@ -178,6 +195,7 @@ type application struct {
 	readyTimeouts   atomic.Uint64
 	overflowCloses  atomic.Uint64
 	userTimeouts    atomic.Uint64
+	drainedCloses   atomic.Uint64
 }
 
 func (a *application) getTunnel() *tunnel {
@@ -231,11 +249,30 @@ func (t *tunnel) shutdown() {
 		t.queuedBytes = 0
 		t.mu.Unlock()
 
-		// Only close streams belonging to this tunnel.
+		// Only streams of this tunnel. Data already received is still
+		// delivered to the user before their socket is closed.
 		for _, s := range all {
-			s.stop()
+			t.drainStream(s)
 		}
 	})
+}
+
+// drainStream marks a stream (already removed from t.streams) as finished.
+// Its writer flushes whatever is queued and then closes the user's socket.
+func (t *tunnel) drainStream(s *stream) {
+	t.mu.Lock()
+	s.closing = true
+	pending := len(s.queue) > 0
+	t.mu.Unlock()
+
+	s.remoteClosed.Store(true)
+	s.wake()
+
+	if pending {
+		t.app.drainedCloses.Add(1)
+		// Guard against a user that never reads.
+		time.AfterFunc(drainTimeout, s.stop)
+	}
 }
 
 // write sends one frame. The header and payload go straight into the
@@ -321,6 +358,9 @@ func (t *tunnel) addStream(ws *websocket.Conn) *stream {
 	return s
 }
 
+// closeStream aborts a stream right now; queued data is discarded. Use it for
+// local failures (user gone, overflow, write error). Remote closes go through
+// remoteClose, which flushes first.
 func (t *tunnel) closeStream(id uint32, notify bool) {
 	t.mu.Lock()
 
@@ -328,6 +368,9 @@ func (t *tunnel) closeStream(id uint32, notify bool) {
 	if s != nil {
 		delete(t.streams, id)
 		t.queuedBytes -= s.queuedBytes
+		if t.queuedBytes < 0 {
+			t.queuedBytes = 0
+		}
 		s.queuedBytes = 0
 		s.queue = nil
 	}
@@ -346,9 +389,28 @@ func (t *tunnel) closeStream(id uint32, notify bool) {
 	}
 }
 
+// remoteClose handles a CLOSE from the Worker. It is never echoed back, and
+// data that arrived before it is still delivered. Previously the user socket
+// was cut immediately, which truncated responses whenever the origin closed
+// right after sending its last bytes.
+func (t *tunnel) remoteClose(id uint32) {
+	t.mu.Lock()
+	s := t.streams[id]
+	if s != nil {
+		delete(t.streams, id)
+	}
+	t.mu.Unlock()
+
+	if s == nil {
+		t.unknownCloses.Add(1)
+		return
+	}
+
+	t.drainStream(s)
+}
+
 // enqueue never blocks: a slow user must not stall the shared tunnel reader.
-// The queue is limited by bytes only. (It used to also be limited to 64
-// messages, which killed streams during ordinary bursts.)
+// The queue is limited by bytes only.
 func (t *tunnel) enqueue(id uint32, payload []byte) {
 	if len(payload) == 0 {
 		return
@@ -376,21 +438,19 @@ func (t *tunnel) enqueue(id uint32, payload []byte) {
 
 	t.mu.Unlock()
 
-	select {
-	case s.notify <- struct{}{}:
-	default:
-	}
+	s.wake()
 }
 
-// takeBatch removes queued messages (up to maxBatchBytes in total, always at
-// least one) and returns them in buf's storage.
-func (t *tunnel) takeBatch(s *stream, buf [][]byte) (batch [][]byte, more, alive bool) {
+// takeBatch removes queued messages and returns them in buf's storage.
+func (t *tunnel) takeBatch(s *stream, buf [][]byte) (batch [][]byte, closing, alive bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.streams[s.id] != s {
+	if t.streams[s.id] != s && !s.closing {
 		return buf[:0], false, false
 	}
+
+	closing = s.closing
 
 	n, size := 0, 0
 	for n < len(s.queue) {
@@ -416,8 +476,11 @@ func (t *tunnel) takeBatch(s *stream, buf [][]byte) (batch [][]byte, more, alive
 
 	s.queuedBytes -= size
 	t.queuedBytes -= size
+	if t.queuedBytes < 0 {
+		t.queuedBytes = 0
+	}
 
-	return batch, len(s.queue) > 0, true
+	return batch, closing, true
 }
 
 func writeBatch(ws *websocket.Conn, batch [][]byte) error {
@@ -444,8 +507,7 @@ func writeBatch(ws *websocket.Conn, batch [][]byte) error {
 	return w.Close()
 }
 
-// userWriter is the only writer of the user's socket. It also pings the user
-// so dead mobile connections are reaped instead of leaking stream slots.
+// userWriter is the only writer of the user's socket.
 func (t *tunnel) userWriter(s *stream) {
 	ping := time.NewTicker(userPingEvery)
 	defer ping.Stop()
@@ -465,6 +527,7 @@ func (t *tunnel) userWriter(s *stream) {
 			)
 			if err != nil {
 				t.closeStream(s.id, true)
+				s.stop()
 				return
 			}
 
@@ -476,25 +539,30 @@ func (t *tunnel) userWriter(s *stream) {
 				default:
 				}
 
-				var more, alive bool
-				batch, more, alive = t.takeBatch(s, batch)
+				var closing, alive bool
+				batch, closing, alive = t.takeBatch(s, batch)
 
 				if !alive {
 					return
 				}
 
-				if len(batch) == 0 {
-					break
+				if len(batch) > 0 {
+					if err := writeBatch(s.ws, batch); err != nil {
+						t.closeStream(s.id, true)
+						s.stop()
+						return
+					}
+
+					continue // look again: more data, or finished meanwhile
 				}
 
-				if err := writeBatch(s.ws, batch); err != nil {
-					t.closeStream(s.id, true)
+				if closing {
+					// Everything delivered; now it is safe to close.
+					s.stop()
 					return
 				}
 
-				if !more {
-					break
-				}
+				break
 			}
 		}
 	}
@@ -549,8 +617,7 @@ func (t *tunnel) run() error {
 		}
 
 		// Any traffic proves the tunnel is alive (including the Worker's
-		// application-level PING). Before, only native pongs extended the
-		// deadline, so a busy-but-delayed or non-ponging link got dropped.
+		// application-level PING), not just native pongs.
 		if now := time.Now(); now.Sub(lastRefresh) >= deadlineRefresh {
 			_ = t.ws.SetReadDeadline(now.Add(tunnelReadTimeout))
 			lastRefresh = now
@@ -579,16 +646,8 @@ func (t *tunnel) run() error {
 			}
 
 		case frameClose:
-			t.mu.Lock()
-			_, exists := t.streams[id]
-			t.mu.Unlock()
-
-			if !exists {
-				t.unknownCloses.Add(1)
-			}
-
 			// Never echo a remote CLOSE.
-			t.closeStream(id, false)
+			t.remoteClose(id)
 
 		case framePing:
 			if err := t.write(framePong, 0, nil); err != nil {
@@ -604,13 +663,24 @@ func (t *tunnel) run() error {
 	}
 }
 
-func (a *application) authorized(next http.HandlerFunc) http.HandlerFunc {
+// authorized checks the Bearer header. With allowQuery it also accepts
+// ?key=<secret>, because a browser cannot send an Authorization header.
+func (a *application) authorized(next http.HandlerFunc, allowQuery bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		actual := []byte(r.Header.Get("Authorization"))
-		expected := []byte("Bearer " + a.secret)
+		ok := subtle.ConstantTimeCompare(
+			[]byte(r.Header.Get("Authorization")),
+			[]byte("Bearer "+a.secret),
+		) == 1
 
-		if subtle.ConstantTimeCompare(actual, expected) != 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if !ok && allowQuery {
+			ok = subtle.ConstantTimeCompare(
+				[]byte(r.URL.Query().Get("key")),
+				[]byte(a.secret),
+			) == 1
+		}
+
+		if !ok {
+			http.Error(w, "unauthorized (in a browser use ?key=<secret>)", http.StatusUnauthorized)
 			return
 		}
 
@@ -716,6 +786,7 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 
 	a.streamsOpened.Add(1)
 
+	defer s.stop() // runs last: guarantees the socket is closed
 	defer t.closeStream(s.id, true)
 	go t.userWriter(s)
 
@@ -762,6 +833,11 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 		default:
 		}
 
+		// The origin already closed; just let the queued data drain.
+		if s.remoteClosed.Load() {
+			continue
+		}
+
 		// Split big uploads so other streams can interleave on the tunnel.
 		for len(data) > 0 {
 			n := len(data)
@@ -780,7 +856,7 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 
 func (a *application) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	result := map[string]any{
-		"version":         2,
+		"version":         "2r3",
 		"tunnel":          "disconnected",
 		"streams":         0,
 		"uptimeSeconds":   int(time.Since(a.started).Seconds()),
@@ -790,6 +866,7 @@ func (a *application) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"readyTimeouts":   a.readyTimeouts.Load(),
 		"overflowCloses":  a.overflowCloses.Load(),
 		"userTimeouts":    a.userTimeouts.Load(),
+		"drainedCloses":   a.drainedCloses.Load(),
 	}
 
 	if t := a.getTunnel(); t != nil {
@@ -813,9 +890,9 @@ func (a *application) handleHealth(w http.ResponseWriter, _ *http.Request) {
 func (a *application) handler() http.Handler {
 	mux := http.NewServeMux()
 
-	mux.HandleFunc(tunnelPath, a.authorized(a.handleTunnel))
+	mux.HandleFunc(tunnelPath, a.authorized(a.handleTunnel, false))
 	mux.HandleFunc(publicWSPath, a.handlePublic)
-	mux.HandleFunc("/__tunnel/health", a.authorized(a.handleHealth))
+	mux.HandleFunc("/__tunnel/health", a.authorized(a.handleHealth, true))
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" && r.Method == http.MethodGet {
