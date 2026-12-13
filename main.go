@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -27,31 +29,52 @@ const (
 	framePong  byte = 5
 	frameReady byte = 7
 
-	maxPayload          = 2 * 1024 * 1024
-	maxStreams          = 128
-	maxStreamQueueBytes = 4 * 1024 * 1024
-	maxTunnelQueueBytes = 16 * 1024 * 1024
-	writeTimeout        = 10 * time.Second
+	// Limit protection (kept in sync with the Worker).
+	maxPayload = 2 * 1024 * 1024
+	maxStreams = 128
+
+	// Per-stream / per-tunnel memory caps for data waiting to reach a user.
+	// There is no end-to-end backpressure (Workers WebSockets cannot pause
+	// their origin), so these are the only brake. They were 4 MB / 16 MB,
+	// which killed fast downloads to slower clients.
+	maxStreamQueueBytes = 8 * 1024 * 1024
+	maxTunnelQueueBytes = 48 * 1024 * 1024
+
+	// Upload messages larger than this are split so one heavy stream cannot
+	// hold the shared tunnel write lock for long (head-of-line blocking).
+	maxUploadChunk = 32 * 1024
+
+	// Small queued download messages are merged into one WebSocket message up
+	// to this size (fewer syscalls and frames). Set to 0 to disable merging.
+	maxBatchBytes = 64 * 1024
+
+	writeTimeout   = 10 * time.Second
+	readyTimeout   = 15 * time.Second
+	tunnelWaitTime = 3 * time.Second // hold new users briefly during a reconnect
+
+	tunnelPingEvery   = 20 * time.Second
+	tunnelReadTimeout = 75 * time.Second
+
+	userPingEvery   = 30 * time.Second
+	userReadTimeout = 100 * time.Second
+
+	deadlineRefresh = time.Second
 )
 
 var errClosed = errors.New("tunnel or stream closed")
 
-var upgrader = websocket.Upgrader{
+var tunnelUpgrader = websocket.Upgrader{
+	ReadBufferSize:   64 * 1024,
+	WriteBufferSize:  64 * 1024,
+	HandshakeTimeout: 10 * time.Second,
+	CheckOrigin:      func(_ *http.Request) bool { return true },
+}
+
+var userUpgrader = websocket.Upgrader{
 	ReadBufferSize:   32 * 1024,
 	WriteBufferSize:  32 * 1024,
 	HandshakeTimeout: 10 * time.Second,
-	CheckOrigin: func(_ *http.Request) bool {
-		return true
-	},
-}
-
-func encodeFrame(kind byte, id uint32, payload []byte) []byte {
-	data := make([]byte, 9+len(payload))
-	data[0] = kind
-	binary.BigEndian.PutUint32(data[1:5], id)
-	binary.BigEndian.PutUint32(data[5:9], uint32(len(payload)))
-	copy(data[9:], payload)
-	return data
+	CheckOrigin:      func(_ *http.Request) bool { return true },
 }
 
 func decodeFrame(data []byte) (byte, uint32, []byte, bool) {
@@ -84,34 +107,59 @@ func decodeFrame(data []byte) (byte, uint32, []byte, bool) {
 	return kind, id, data[9:], true
 }
 
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 type stream struct {
-	id          uint32
-	ws          *websocket.Conn
-	ready       chan struct{}
-	done        chan struct{}
-	queue       chan []byte
+	id     uint32
+	ws     *websocket.Conn
+	ready  chan struct{}
+	done   chan struct{}
+	notify chan struct{} // capacity 1: "queue has data"
+
+	// Guarded by tunnel.mu.
+	queue       [][]byte
 	queuedBytes int
-	readyOnce   sync.Once
-	stopOnce    sync.Once
+
+	readyOnce sync.Once
+	stopOnce  sync.Once
 }
 
 func (s *stream) stop() {
 	s.stopOnce.Do(func() {
 		close(s.done)
-		_ = s.ws.Close()
+
+		// Send a proper close frame so clients see a clean end instead of a
+		// connection reset. Done in a goroutine so a stuck peer can never
+		// block the caller (the tunnel reader, shutdown, ...).
+		go func() {
+			_ = s.ws.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+				time.Now().Add(time.Second),
+			)
+			_ = s.ws.Close()
+		}()
 	})
 }
 
 type tunnel struct {
-	app           *application
-	ws            *websocket.Conn
-	done          chan struct{}
-	stopOnce      sync.Once
-	writeMu       sync.Mutex
-	mu            sync.Mutex
-	streams       map[uint32]*stream
-	nextID        uint32
-	queuedBytes   int
+	app    *application
+	ws     *websocket.Conn
+	since  time.Time
+	done   chan struct{}
+	stopOn sync.Once
+
+	writeMu sync.Mutex
+	hdr     [9]byte // guarded by writeMu
+
+	mu          sync.Mutex
+	streams     map[uint32]*stream
+	nextID      uint32
+	queuedBytes int
+
 	framesIn      atomic.Uint64
 	framesOut     atomic.Uint64
 	unknownCloses atomic.Uint64
@@ -119,8 +167,17 @@ type tunnel struct {
 
 type application struct {
 	secret  string
+	started time.Time
+
 	mu      sync.RWMutex
 	current *tunnel
+
+	tunnelsAccepted atomic.Uint64
+	streamsOpened   atomic.Uint64
+	busyRejects     atomic.Uint64
+	readyTimeouts   atomic.Uint64
+	overflowCloses  atomic.Uint64
+	userTimeouts    atomic.Uint64
 }
 
 func (a *application) getTunnel() *tunnel {
@@ -129,8 +186,35 @@ func (a *application) getTunnel() *tunnel {
 	return a.current
 }
 
+// waitTunnel gives the Worker a moment to reconnect instead of failing the
+// user immediately with a 503.
+func (a *application) waitTunnel(ctx context.Context, max time.Duration) *tunnel {
+	if t := a.getTunnel(); t != nil {
+		return t
+	}
+
+	deadline := time.NewTimer(max)
+	defer deadline.Stop()
+
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-deadline.C:
+			return nil
+		case <-tick.C:
+			if t := a.getTunnel(); t != nil {
+				return t
+			}
+		}
+	}
+}
+
 func (t *tunnel) shutdown() {
-	t.stopOnce.Do(func() {
+	t.stopOn.Do(func() {
 		close(t.done)
 		_ = t.ws.Close()
 
@@ -154,6 +238,8 @@ func (t *tunnel) shutdown() {
 	})
 }
 
+// write sends one frame. The header and payload go straight into the
+// WebSocket writer, so there is no per-frame allocation or payload copy.
 func (t *tunnel) write(kind byte, id uint32, payload []byte) error {
 	t.writeMu.Lock()
 
@@ -164,20 +250,39 @@ func (t *tunnel) write(kind byte, id uint32, payload []byte) error {
 	default:
 	}
 
-	err := t.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
-	if err == nil {
-		err = t.ws.WriteMessage(
-			websocket.BinaryMessage,
-			encodeFrame(kind, id, payload),
-		)
-	}
-
+	err := t.writeLocked(kind, id, payload)
 	t.writeMu.Unlock()
 
 	if err != nil {
 		t.shutdown()
-	} else {
-		t.framesOut.Add(1)
+		return err
+	}
+
+	t.framesOut.Add(1)
+	return nil
+}
+
+func (t *tunnel) writeLocked(kind byte, id uint32, payload []byte) error {
+	if err := t.ws.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return err
+	}
+
+	w, err := t.ws.NextWriter(websocket.BinaryMessage)
+	if err != nil {
+		return err
+	}
+
+	t.hdr[0] = kind
+	binary.BigEndian.PutUint32(t.hdr[1:5], id)
+	binary.BigEndian.PutUint32(t.hdr[5:9], uint32(len(payload)))
+
+	_, err = w.Write(t.hdr[:])
+	if err == nil && len(payload) > 0 {
+		_, err = w.Write(payload)
+	}
+
+	if cerr := w.Close(); err == nil {
+		err = cerr
 	}
 
 	return err
@@ -205,11 +310,11 @@ func (t *tunnel) addStream(ws *websocket.Conn) *stream {
 	}
 
 	s := &stream{
-		id:    t.nextID,
-		ws:    ws,
-		ready: make(chan struct{}),
-		done:  make(chan struct{}),
-		queue: make(chan []byte, 64),
+		id:     t.nextID,
+		ws:     ws,
+		ready:  make(chan struct{}),
+		done:   make(chan struct{}),
+		notify: make(chan struct{}, 1),
 	}
 
 	t.streams[s.id] = s
@@ -224,6 +329,7 @@ func (t *tunnel) closeStream(id uint32, notify bool) {
 		delete(t.streams, id)
 		t.queuedBytes -= s.queuedBytes
 		s.queuedBytes = 0
+		s.queue = nil
 	}
 
 	t.mu.Unlock()
@@ -240,8 +346,14 @@ func (t *tunnel) closeStream(id uint32, notify bool) {
 	}
 }
 
-// A slow user must not block the shared tunnel reader.
+// enqueue never blocks: a slow user must not stall the shared tunnel reader.
+// The queue is limited by bytes only. (It used to also be limited to 64
+// messages, which killed streams during ordinary bursts.)
 func (t *tunnel) enqueue(id uint32, payload []byte) {
+	if len(payload) == 0 {
+		return
+	}
+
 	t.mu.Lock()
 
 	s := t.streams[id]
@@ -250,103 +362,203 @@ func (t *tunnel) enqueue(id uint32, payload []byte) {
 		return
 	}
 
-	queued := false
-
-	if s.queuedBytes+len(payload) <= maxStreamQueueBytes &&
-		t.queuedBytes+len(payload) <= maxTunnelQueueBytes {
-		select {
-		case s.queue <- payload:
-			s.queuedBytes += len(payload)
-			t.queuedBytes += len(payload)
-			queued = true
-		default:
-		}
+	if s.queuedBytes+len(payload) > maxStreamQueueBytes ||
+		t.queuedBytes+len(payload) > maxTunnelQueueBytes {
+		t.mu.Unlock()
+		t.app.overflowCloses.Add(1)
+		t.closeStream(id, true)
+		return
 	}
+
+	s.queue = append(s.queue, payload)
+	s.queuedBytes += len(payload)
+	t.queuedBytes += len(payload)
 
 	t.mu.Unlock()
 
-	if !queued {
-		t.closeStream(id, true)
+	select {
+	case s.notify <- struct{}{}:
+	default:
 	}
 }
 
+// takeBatch removes queued messages (up to maxBatchBytes in total, always at
+// least one) and returns them in buf's storage.
+func (t *tunnel) takeBatch(s *stream, buf [][]byte) (batch [][]byte, more, alive bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.streams[s.id] != s {
+		return buf[:0], false, false
+	}
+
+	n, size := 0, 0
+	for n < len(s.queue) {
+		l := len(s.queue[n])
+		if n > 0 && size+l > maxBatchBytes {
+			break
+		}
+		size += l
+		n++
+	}
+
+	batch = append(buf[:0], s.queue[:n]...)
+
+	for i := 0; i < n; i++ {
+		s.queue[i] = nil // let the GC reclaim sent buffers
+	}
+
+	if n == len(s.queue) {
+		s.queue = s.queue[:0] // keep capacity
+	} else {
+		s.queue = s.queue[n:]
+	}
+
+	s.queuedBytes -= size
+	t.queuedBytes -= size
+
+	return batch, len(s.queue) > 0, true
+}
+
+func writeBatch(ws *websocket.Conn, batch [][]byte) error {
+	if err := ws.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return err
+	}
+
+	if len(batch) == 1 {
+		return ws.WriteMessage(websocket.BinaryMessage, batch[0])
+	}
+
+	w, err := ws.NextWriter(websocket.BinaryMessage)
+	if err != nil {
+		return err
+	}
+
+	for _, p := range batch {
+		if _, err = w.Write(p); err != nil {
+			_ = w.Close()
+			return err
+		}
+	}
+
+	return w.Close()
+}
+
+// userWriter is the only writer of the user's socket. It also pings the user
+// so dead mobile connections are reaped instead of leaking stream slots.
 func (t *tunnel) userWriter(s *stream) {
+	ping := time.NewTicker(userPingEvery)
+	defer ping.Stop()
+
+	var batch [][]byte
+
 	for {
 		select {
 		case <-s.done:
 			return
 
-		case payload := <-s.queue:
-			t.mu.Lock()
-
-			if t.streams[s.id] != s {
-				t.mu.Unlock()
+		case <-ping.C:
+			err := s.ws.WriteControl(
+				websocket.PingMessage,
+				nil,
+				time.Now().Add(writeTimeout),
+			)
+			if err != nil {
+				t.closeStream(s.id, true)
 				return
 			}
 
-			s.queuedBytes -= len(payload)
-			t.queuedBytes -= len(payload)
-			t.mu.Unlock()
+		case <-s.notify:
+			for {
+				select {
+				case <-s.done:
+					return
+				default:
+				}
 
-			err := s.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
-			if err == nil {
-				err = s.ws.WriteMessage(websocket.BinaryMessage, payload)
+				var more, alive bool
+				batch, more, alive = t.takeBatch(s, batch)
+
+				if !alive {
+					return
+				}
+
+				if len(batch) == 0 {
+					break
+				}
+
+				if err := writeBatch(s.ws, batch); err != nil {
+					t.closeStream(s.id, true)
+					return
+				}
+
+				if !more {
+					break
+				}
 			}
+		}
+	}
+}
 
+func (t *tunnel) pinger() {
+	ticker := time.NewTicker(tunnelPingEvery)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-t.done:
+			return
+
+		case <-ticker.C:
+			// Native WebSocket ping, not an application frame.
+			err := t.ws.WriteControl(
+				websocket.PingMessage,
+				nil,
+				time.Now().Add(writeTimeout),
+			)
 			if err != nil {
-				t.closeStream(s.id, true)
+				t.shutdown()
 				return
 			}
 		}
 	}
 }
 
-func (t *tunnel) run() {
+func (t *tunnel) run() error {
 	defer t.shutdown()
 
 	t.ws.SetReadLimit(maxPayload + 9)
-	_ = t.ws.SetReadDeadline(time.Now().Add(70 * time.Second))
+	_ = t.ws.SetReadDeadline(time.Now().Add(tunnelReadTimeout))
 
 	t.ws.SetPongHandler(func(string) error {
-		return t.ws.SetReadDeadline(time.Now().Add(70 * time.Second))
+		return t.ws.SetReadDeadline(time.Now().Add(tunnelReadTimeout))
 	})
 
-	go func() {
-		ticker := time.NewTicker(20 * time.Second)
-		defer ticker.Stop()
+	go t.pinger()
 
-		for {
-			select {
-			case <-t.done:
-				return
-
-			case <-ticker.C:
-				// Native WebSocket ping, not an application DATA message.
-				err := t.ws.WriteControl(
-					websocket.PingMessage,
-					nil,
-					time.Now().Add(writeTimeout),
-				)
-				if err != nil {
-					t.shutdown()
-					return
-				}
-			}
-		}
-	}()
+	lastRefresh := time.Now()
 
 	for {
 		messageType, data, err := t.ws.ReadMessage()
 		if err != nil {
-			return
+			return err
 		}
+
 		if messageType != websocket.BinaryMessage {
-			return
+			return errors.New("non-binary message on tunnel")
+		}
+
+		// Any traffic proves the tunnel is alive (including the Worker's
+		// application-level PING). Before, only native pongs extended the
+		// deadline, so a busy-but-delayed or non-ponging link got dropped.
+		if now := time.Now(); now.Sub(lastRefresh) >= deadlineRefresh {
+			_ = t.ws.SetReadDeadline(now.Add(tunnelReadTimeout))
+			lastRefresh = now
 		}
 
 		kind, id, payload, ok := decodeFrame(data)
 		if !ok {
-			return
+			return errors.New("malformed frame")
 		}
 
 		t.framesIn.Add(1)
@@ -380,14 +592,14 @@ func (t *tunnel) run() {
 
 		case framePing:
 			if err := t.write(framePong, 0, nil); err != nil {
-				return
+				return err
 			}
 
 		case framePong:
 			// Nothing to do.
 
 		default:
-			return
+			return errors.New("unexpected frame type")
 		}
 	}
 }
@@ -432,7 +644,7 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ws, err := upgrader.Upgrade(w, r, nil)
+	ws, err := tunnelUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -440,6 +652,7 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	t := &tunnel{
 		app:     a,
 		ws:      ws,
+		since:   time.Now(),
 		done:    make(chan struct{}),
 		streams: make(map[uint32]*stream),
 	}
@@ -450,12 +663,20 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 
 	if old != nil {
+		log.Print("Replacing previous tunnel")
 		old.shutdown()
 	}
 
-	log.Print("Tunnel connected (v2)")
-	t.run()
-	log.Print("Tunnel disconnected (v2)")
+	a.tunnelsAccepted.Add(1)
+	log.Printf("Tunnel connected (v2) from %s", r.RemoteAddr)
+
+	err = t.run()
+
+	log.Printf(
+		"Tunnel disconnected after %s: %v",
+		time.Since(t.since).Round(time.Second),
+		err,
+	)
 }
 
 func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
@@ -463,25 +684,37 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	t := a.getTunnel()
+	t := a.waitTunnel(r.Context(), tunnelWaitTime)
 	if t == nil {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "tunnel unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
-	ws, err := upgrader.Upgrade(w, r, nil)
+	ws, err := userUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 
 	ws.SetReadLimit(maxPayload)
+	_ = ws.SetReadDeadline(time.Now().Add(userReadTimeout))
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(userReadTimeout))
+	})
 
 	s := t.addStream(ws)
 	if s == nil {
+		a.busyRejects.Add(1)
+		_ = ws.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "busy"),
+			time.Now().Add(time.Second),
+		)
 		_ = ws.Close()
 		return
 	}
+
+	a.streamsOpened.Add(1)
 
 	defer t.closeStream(s.id, true)
 	go t.userWriter(s)
@@ -490,7 +723,7 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	timer := time.NewTimer(15 * time.Second)
+	timer := time.NewTimer(readyTimeout)
 	defer timer.Stop()
 
 	select {
@@ -498,14 +731,29 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 	case <-s.done:
 		return
 	case <-timer.C:
+		a.readyTimeouts.Add(1)
 		return
 	}
+
+	lastRefresh := time.Now()
 
 	// Do not read client payload until the origin is connected.
 	for {
 		kind, data, err := ws.ReadMessage()
-		if err != nil || kind != websocket.BinaryMessage {
+		if err != nil {
+			if isTimeout(err) {
+				a.userTimeouts.Add(1)
+			}
 			return
+		}
+
+		if kind != websocket.BinaryMessage {
+			return
+		}
+
+		if now := time.Now(); now.Sub(lastRefresh) >= deadlineRefresh {
+			_ = ws.SetReadDeadline(now.Add(userReadTimeout))
+			lastRefresh = now
 		}
 
 		select {
@@ -514,17 +762,34 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 		default:
 		}
 
-		if err := t.write(frameData, s.id, data); err != nil {
-			return
+		// Split big uploads so other streams can interleave on the tunnel.
+		for len(data) > 0 {
+			n := len(data)
+			if n > maxUploadChunk {
+				n = maxUploadChunk
+			}
+
+			if err := t.write(frameData, s.id, data[:n]); err != nil {
+				return
+			}
+
+			data = data[n:]
 		}
 	}
 }
 
 func (a *application) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	result := map[string]any{
-		"version": 2,
-		"tunnel":  "disconnected",
-		"streams": 0,
+		"version":         2,
+		"tunnel":          "disconnected",
+		"streams":         0,
+		"uptimeSeconds":   int(time.Since(a.started).Seconds()),
+		"tunnelsAccepted": a.tunnelsAccepted.Load(),
+		"streamsOpened":   a.streamsOpened.Load(),
+		"busyRejects":     a.busyRejects.Load(),
+		"readyTimeouts":   a.readyTimeouts.Load(),
+		"overflowCloses":  a.overflowCloses.Load(),
+		"userTimeouts":    a.userTimeouts.Load(),
 	}
 
 	if t := a.getTunnel(); t != nil {
@@ -534,6 +799,7 @@ func (a *application) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		t.mu.Unlock()
 
 		result["tunnel"] = "connected"
+		result["tunnelAgeSeconds"] = int(time.Since(t.since).Seconds())
 		result["framesIn"] = t.framesIn.Load()
 		result["framesOut"] = t.framesOut.Load()
 		result["unknownCloses"] = t.unknownCloses.Load()
@@ -578,9 +844,11 @@ func main() {
 		port = "80"
 	}
 
+	app := &application{secret: secret, started: time.Now()}
+
 	server := &http.Server{
 		Addr:              ":" + port,
-		Handler:           (&application{secret: secret}).handler(),
+		Handler:           app.handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       65 * time.Second,
 		MaxHeaderBytes:    16 * 1024,
