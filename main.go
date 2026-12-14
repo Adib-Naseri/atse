@@ -36,17 +36,16 @@ const (
 	// Memory caps for data waiting to reach a user. There is no end-to-end
 	// backpressure (Workers WebSockets cannot pause their origin), so these
 	// are the only brake.
-	maxStreamQueueBytes = 8 * 1024 * 1024
-	maxTunnelQueueBytes = 48 * 1024 * 1024
+	maxStreamQueueBytes = 32 * 1024 * 1024
+	maxTunnelQueueBytes = 96 * 1024 * 1024
 
 	// Uploads larger than this are split so one heavy stream cannot hold the
 	// shared tunnel write lock for long.
 	maxUploadChunk = 32 * 1024
 
-	// Merging several queued download messages into one WebSocket message.
-	// 0 = off (default): every origin message is forwarded as its own message,
-	// exactly like the original relay. Raise to e.g. 64*1024 to enable.
-	maxBatchBytes = 0
+	// Merge queued download chunks into bounded WebSocket messages to reduce
+	// per-message overhead without building large batches.
+	maxBatchBytes = 64 * 1024
 
 	writeTimeout   = 10 * time.Second
 	readyTimeout   = 15 * time.Second
@@ -150,14 +149,16 @@ func (s *stream) stop() {
 		close(s.done)
 
 		// Done in a goroutine so a stuck peer can never block the caller.
-		go func() {
-			_ = s.ws.WriteControl(
-				websocket.CloseMessage,
-				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
-				time.Now().Add(time.Second),
-			)
-			_ = s.ws.Close()
-		}()
+		if s.ws != nil {
+			go func() {
+				_ = s.ws.WriteControl(
+					websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+					time.Now().Add(time.Second),
+				)
+				_ = s.ws.Close()
+			}()
+		}
 	})
 }
 
@@ -271,7 +272,12 @@ func (t *tunnel) drainStream(s *stream) {
 	if pending {
 		t.app.drainedCloses.Add(1)
 		// Guard against a user that never reads.
-		time.AfterFunc(drainTimeout, s.stop)
+		time.AfterFunc(drainTimeout, func() {
+			// The stream was already removed by remoteClose. If the peer is
+			// not reading, discard its remaining queue and release the tunnel-
+			// wide byte budget before closing it.
+			t.abortStream(s, false)
+		})
 	}
 }
 
@@ -363,29 +369,33 @@ func (t *tunnel) addStream(ws *websocket.Conn) *stream {
 // remoteClose, which flushes first.
 func (t *tunnel) closeStream(id uint32, notify bool) {
 	t.mu.Lock()
-
 	s := t.streams[id]
+	t.mu.Unlock()
 	if s != nil {
-		delete(t.streams, id)
-		t.queuedBytes -= s.queuedBytes
-		if t.queuedBytes < 0 {
-			t.queuedBytes = 0
-		}
-		s.queuedBytes = 0
-		s.queue = nil
+		t.abortStream(s, notify)
 	}
+}
 
+// abortStream releases queued data even when remoteClose already removed the
+// stream from the map. This avoids stale tunnel-wide queue accounting when a
+// slow or disconnected client cannot drain the final response.
+func (t *tunnel) abortStream(s *stream, notify bool) {
+	t.mu.Lock()
+	wasRegistered := t.streams[s.id] == s
+	if wasRegistered {
+		delete(t.streams, s.id)
+	}
+	t.queuedBytes -= s.queuedBytes
+	if t.queuedBytes < 0 {
+		t.queuedBytes = 0
+	}
+	s.queuedBytes = 0
+	s.queue = nil
 	t.mu.Unlock()
 
-	// Unknown or already-closed streams never produce another CLOSE.
-	if s == nil {
-		return
-	}
-
 	s.stop()
-
-	if notify {
-		_ = t.write(frameClose, id, nil)
+	if notify && wasRegistered {
+		_ = t.write(frameClose, s.id, nil)
 	}
 }
 
@@ -526,8 +536,7 @@ func (t *tunnel) userWriter(s *stream) {
 				time.Now().Add(writeTimeout),
 			)
 			if err != nil {
-				t.closeStream(s.id, true)
-				s.stop()
+				t.abortStream(s, true)
 				return
 			}
 
@@ -548,8 +557,7 @@ func (t *tunnel) userWriter(s *stream) {
 
 				if len(batch) > 0 {
 					if err := writeBatch(s.ws, batch); err != nil {
-						t.closeStream(s.id, true)
-						s.stop()
+						t.abortStream(s, true)
 						return
 					}
 
@@ -787,7 +795,7 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 	a.streamsOpened.Add(1)
 
 	defer s.stop() // runs last: guarantees the socket is closed
-	defer t.closeStream(s.id, true)
+	defer t.abortStream(s, true)
 	go t.userWriter(s)
 
 	if err := t.write(frameOpen, s.id, nil); err != nil {
@@ -856,7 +864,7 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 
 func (a *application) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	result := map[string]any{
-		"version":         "2r3",
+		"version":         "2r4",
 		"tunnel":          "disconnected",
 		"streams":         0,
 		"uptimeSeconds":   int(time.Since(a.started).Seconds()),
@@ -906,12 +914,12 @@ func (a *application) handler() http.Handler {
 }
 
 func main() {
-	// The existing secret is built in. An override is optional.
+	// Keep the original setup: TUNNEL_SECRET may override the built-in value,
+	// but no additional secret configuration is required for the existing deployment.
 	secret := os.Getenv("TUNNEL_SECRET")
 	if secret == "" {
 		secret = tunnelSecret
 	}
-
 	if len(secret) < 32 {
 		log.Fatal("Tunnel secret must contain at least 32 characters")
 	}
