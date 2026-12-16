@@ -6,66 +6,137 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+// Revision 5 - why large downloads used to die ("unexpected end of stream"):
+//
+// Nothing on this path can tell the origin to slow down, so when a download is
+// faster than the user's connection the surplus has to wait somewhere. Every
+// earlier version waited in a RAM queue with a small cap and, when the cap was
+// hit, closed the stream. Browsers see that as "unexpected end of stream" and
+// start over. Telegram works because it downloads in small request/response
+// chunks, so nothing ever piles up.
+//
+// What this revision does about it:
+//  - The per-stream download queue lives in RAM first and then spills to disk
+//    (many GB), so a slow user can no longer trigger a kill. A stream is only
+//    closed if RAM *and* disk caps are both exhausted.
+//  - Credit (WINDOW frames) is returned when data is RECEIVED from the tunnel,
+//    not when it is delivered, so a slow user never backs up the shared tunnel
+//    and never makes the Worker hold a backlog. If the Worker uses real
+//    backpressure (raw-socket origin mode, flag from the Worker) credit is
+//    instead returned on delivery, which slows the origin itself.
+//  - Credit windows follow the tunnel's measured speed (about 0.3 s of data,
+//    512 KB to 4 MB, shared by the bulk streams on it): big enough that one
+//    stream is not limited to window/RTT, small enough that small requests
+//    do not queue behind a download.
+//  - Write timeouts are far longer: a mobile link that stalls for 15 seconds
+//    no longer kills the user's stream (10 s before) or the whole tunnel.
+//  - New streams avoid tunnels that currently carry a bulk download.
+//
+// Plus everything from revision 4 (parallel tunnels, pipelined first bytes,
+// flush-before-close, /health on the tunnel path).
 
 const (
 	tunnelSecret = "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49"
 	publicWSPath = "/v1/orders/8472915360/current-location"
 	tunnelPath   = "/__current/location"
 
-	frameOpen  byte = 1
-	frameData  byte = 2
-	frameClose byte = 3
-	framePing  byte = 4
-	framePong  byte = 5
-	frameReady byte = 7
+	frameOpen   byte = 1
+	frameData   byte = 2
+	frameClose  byte = 3
+	framePing   byte = 4
+	framePong   byte = 5
+	frameWindow byte = 6 // Go -> Worker: payload = uint32 credit (bytes)
+	frameReady  byte = 7
+	frameFlags  byte = 8 // Worker -> Go: payload = 1 byte of flags
 
-	// Limit protection (kept in sync with the Worker).
+	flagBackpressure byte = 1 // Worker really stops reading the origin when out of credit
+
+	// Limit protection (keep in sync with the Worker).
 	maxPayload = 2 * 1024 * 1024
-	maxStreams = 128
+	maxStreams = 192 // across all tunnels
 
-	// Memory caps for data waiting to reach a user. There is no end-to-end
-	// backpressure (Workers WebSockets cannot pause their origin), so these
-	// are the only brake.
-	maxStreamQueueBytes = 32 * 1024 * 1024
-	maxTunnelQueueBytes = 96 * 1024 * 1024
+	maxTunnelSlots = 8
+
+	// Flow control. The Worker starts every stream with initialWindow bytes of
+	// credit; sustained downloads are granted extra credit up to maxWindow.
+	initialWindow   = 512 * 1024
+	maxWindow       = 4 * 1024 * 1024
+	creditThreshold = 64 * 1024
+
+	// A stream that received more than bulkBytes in the last 2 seconds counts
+	// as a bulk download when choosing a tunnel for a new stream.
+	bulkBytes = 2 * 1024 * 1024
+
+	// Data a user may send before the Worker confirms the origin is connected.
+	maxPreReadyBytes = 64 * 1024
 
 	// Uploads larger than this are split so one heavy stream cannot hold the
 	// shared tunnel write lock for long.
 	maxUploadChunk = 32 * 1024
 
-	// Merge queued download chunks into bounded WebSocket messages to reduce
-	// per-message overhead without building large batches.
-	maxBatchBytes = 64 * 1024
+	// Messages read back from the disk queue are at most this large.
+	spillReadSize = 32 * 1024
 
-	writeTimeout   = 10 * time.Second
+	// Merging queued in-memory download messages into one WebSocket message.
+	// 0 = off: every origin message is forwarded as its own message.
+	maxBatchBytes = 0
+
 	readyTimeout   = 15 * time.Second
-	tunnelWaitTime = 3 * time.Second // hold new users briefly during a reconnect
-
-	// When the origin closes a stream, queued data is flushed to the user
-	// first. This is the longest we wait for a stuck user.
-	drainTimeout = 20 * time.Second
+	tunnelWaitTime = 3 * time.Second
 
 	tunnelPingEvery   = 20 * time.Second
 	tunnelReadTimeout = 75 * time.Second
 
-	// User sockets get keepalive pings (keeps NATs/CDNs from dropping idle
-	// connections) but are only reaped after a very long silence, so a client
-	// that never answers pings is not killed while idle.
 	userPingEvery   = 30 * time.Second
 	userReadTimeout = 10 * time.Minute
 
-	deadlineRefresh = time.Second
+	controlWriteTimeout = 10 * time.Second
+	deadlineRefresh     = time.Second
+	statsLogEvery       = 60 * time.Second
 )
+
+// config holds the tunables that can be changed by environment variables
+// (and by tests).
+type config struct {
+	totalRAM  int64 // bytes of RAM for queued download data, all streams together
+	streamRAM int64 // bytes one stream may queue in RAM (before spilling to disk)
+
+	spillDir string
+	spillMax int64 // bytes of disk for queued download data; 0 = disabled
+	spillSeg int64 // size of one spill file segment
+
+	// A user that accepts no data at all for this long is dropped. Long on
+	// purpose: dead peers are found by TCP keepalive and pings, and a slow
+	// but alive phone must not lose its download.
+	userWriteTimeout   time.Duration
+	tunnelWriteTimeout time.Duration
+}
+
+var cfg = config{
+	totalRAM:           128 << 20,
+	streamRAM:          16 << 20,
+	spillSeg:           32 << 20,
+	userWriteTimeout:   2 * time.Minute,
+	tunnelWriteTimeout: 30 * time.Second,
+}
 
 var errClosed = errors.New("tunnel or stream closed")
 
@@ -94,7 +165,7 @@ func decodeFrame(data []byte) (byte, uint32, []byte, bool) {
 	id := binary.BigEndian.Uint32(data[1:5])
 
 	switch kind {
-	case frameOpen, frameData, frameClose, frameReady:
+	case frameOpen, frameData, frameClose, frameReady, frameFlags:
 		if id == 0 {
 			return 0, 0, nil, false
 		}
@@ -106,8 +177,16 @@ func decodeFrame(data []byte) (byte, uint32, []byte, bool) {
 		return 0, 0, nil, false
 	}
 
-	if kind != frameData && len(data) != 9 {
-		return 0, 0, nil, false
+	switch kind {
+	case frameData:
+	case frameFlags:
+		if len(data) != 10 {
+			return 0, 0, nil, false
+		}
+	default:
+		if len(data) != 9 {
+			return 0, 0, nil, false
+		}
 	}
 
 	return kind, id, data[9:], true
@@ -118,19 +197,254 @@ func isTimeout(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+func clientAddr(r *http.Request) string {
+	if v := r.Header.Get("X-Forwarded-For"); v != "" {
+		return v
+	}
+	return r.RemoteAddr
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// ---------------------------------------------------------------- histogram
+
+var histLabels = [7]string{"<250ms", "<500ms", "<1s", "<2s", "<4s", "<8s", ">=8s"}
+var histBounds = [6]time.Duration{
+	250 * time.Millisecond, 500 * time.Millisecond, time.Second,
+	2 * time.Second, 4 * time.Second, 8 * time.Second,
+}
+
+type hist struct{ b [7]atomic.Uint64 }
+
+func (h *hist) observe(d time.Duration) {
+	i := 0
+	for i < len(histBounds) && d >= histBounds[i] {
+		i++
+	}
+	h.b[i].Add(1)
+}
+
+func (h *hist) snapshot() []string {
+	out := make([]string, 0, len(histLabels))
+	for i, label := range histLabels {
+		out = append(out, fmt.Sprintf("%s: %d", label, h.b[i].Load()))
+	}
+	return out
+}
+
+// -------------------------------------------------------------- disk spill
+
+var errSpillFull = errors.New("disk queue full")
+
+// spillManager owns the directory and the global disk budget for queued data.
+type spillManager struct {
+	dir string
+	max int64
+	seg int64
+
+	used atomic.Int64
+	peak atomic.Int64
+
+	totalSpilled atomic.Uint64 // bytes ever written
+	streams      atomic.Uint64 // streams that ever spilled
+	errors       atomic.Uint64
+}
+
+func newSpillManager(dir string, max, seg int64) (*spillManager, error) {
+	if max <= 0 {
+		return nil, nil
+	}
+
+	if seg <= 0 {
+		seg = 32 << 20
+	}
+
+	// dir is a sub-directory this program owns; leftovers of a crash go away.
+	if err := os.RemoveAll(dir); err != nil {
+		return nil, err
+	}
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+
+	return &spillManager{dir: dir, max: max, seg: seg}, nil
+}
+
+func (m *spillManager) reserve(n int64) bool {
+	for {
+		cur := m.used.Load()
+		if cur+n > m.max {
+			return false
+		}
+
+		if m.used.CompareAndSwap(cur, cur+n) {
+			if now := cur + n; now > m.peak.Load() {
+				m.peak.Store(now) // approximate peak; fine for diagnostics
+			}
+			return true
+		}
+	}
+}
+
+func (m *spillManager) release(n int64) { m.used.Add(-n) }
+
+type spillSeg struct {
+	f    *os.File
+	path string
+	size int64 // bytes written
+}
+
+// spillQueue is a FIFO of bytes stored in a chain of files. Fully read files
+// are deleted immediately, so disk use follows the backlog.
+type spillQueue struct {
+	m       *spillManager
+	id      uint32
+	segs    []*spillSeg
+	rOff    int64 // read offset inside segs[0]
+	pending int64
+	seq     int
+}
+
+func newSpillQueue(m *spillManager, id uint32) *spillQueue {
+	return &spillQueue{m: m, id: id}
+}
+
+func (q *spillQueue) append(p []byte) error {
+	n := int64(len(p))
+
+	if !q.m.reserve(n) {
+		return errSpillFull
+	}
+
+	var seg *spillSeg
+	if len(q.segs) > 0 {
+		seg = q.segs[len(q.segs)-1]
+	}
+
+	if seg == nil || seg.size >= q.m.seg {
+		path := filepath.Join(q.m.dir, fmt.Sprintf("s%d-%d.bin", q.id, q.seq))
+		q.seq++
+
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o600)
+		if err != nil {
+			q.m.release(n)
+			q.m.errors.Add(1)
+			return err
+		}
+
+		seg = &spillSeg{f: f, path: path}
+		q.segs = append(q.segs, seg)
+	}
+
+	if _, err := seg.f.WriteAt(p, seg.size); err != nil {
+		q.m.release(n)
+		q.m.errors.Add(1)
+		return err
+	}
+
+	seg.size += n
+	q.pending += n
+	q.m.totalSpilled.Add(uint64(n))
+
+	return nil
+}
+
+func (q *spillQueue) removeFirst() {
+	seg := q.segs[0]
+	_ = seg.f.Close()
+	_ = os.Remove(seg.path)
+	q.segs = q.segs[1:]
+	q.rOff = 0
+}
+
+// read fills buf with the oldest queued bytes (0 if none).
+func (q *spillQueue) read(buf []byte) (int, error) {
+	for len(q.segs) > 0 {
+		seg := q.segs[0]
+		avail := seg.size - q.rOff
+
+		if avail <= 0 {
+			if len(q.segs) == 1 {
+				return 0, nil // the segment still being written to
+			}
+
+			q.removeFirst()
+			continue
+		}
+
+		n := min64(int64(len(buf)), avail)
+
+		m, err := seg.f.ReadAt(buf[:n], q.rOff)
+		if int64(m) != n {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			q.m.errors.Add(1)
+			return 0, err
+		}
+
+		q.rOff += n
+		q.pending -= n
+		q.m.release(n)
+
+		if q.pending == 0 {
+			q.closeAll(false) // drained: free the disk right away
+		}
+
+		return int(n), nil
+	}
+
+	return 0, nil
+}
+
+func (q *spillQueue) closeAll(releasePending bool) {
+	for _, seg := range q.segs {
+		_ = seg.f.Close()
+		_ = os.Remove(seg.path)
+	}
+
+	q.segs = nil
+	q.rOff = 0
+
+	if releasePending && q.pending > 0 {
+		q.m.release(q.pending)
+	}
+
+	q.pending = 0
+}
+
+// ------------------------------------------------------------------- stream
+
 type stream struct {
 	id     uint32
 	ws     *websocket.Conn
+	opened time.Time
 	ready  chan struct{}
 	done   chan struct{}
 	notify chan struct{} // capacity 1: "queue has data / state changed"
 
-	// Guarded by tunnel.mu.
-	queue       [][]byte
-	queuedBytes int
-	closing     bool // origin/tunnel finished: flush the queue, then close
+	// Download queue. Guarded by qmu.
+	qmu      sync.Mutex
+	mem      [][]byte
+	memBytes int64
+	sp       *spillQueue
+	rbuf     []byte
+	closing  bool // origin/tunnel finished: flush the queue, then close
+	dead     bool // aborted: everything queued was discarded
 
-	remoteClosed atomic.Bool
+	window        int64        // credit window (creditLoop only)
+	creditPending atomic.Int64 // delivered/received bytes not yet credited
+	bp            atomic.Bool  // Worker honours credit with real backpressure
+	remoteClosed  atomic.Bool
+
+	recvTotal atomic.Int64
+	recvAt    atomic.Int64 // unix nanos of the last DATA frame
 
 	readyOnce sync.Once
 	stopOnce  sync.Once
@@ -149,22 +463,172 @@ func (s *stream) stop() {
 		close(s.done)
 
 		// Done in a goroutine so a stuck peer can never block the caller.
-		if s.ws != nil {
-			go func() {
-				_ = s.ws.WriteControl(
-					websocket.CloseMessage,
-					websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
-					time.Now().Add(time.Second),
-				)
-				_ = s.ws.Close()
-			}()
-		}
+		go func() {
+			_ = s.ws.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+				time.Now().Add(time.Second),
+			)
+			_ = s.ws.Close()
+		}()
 	})
 }
+
+// push queues one DATA payload for the user: RAM while it fits, otherwise the
+// disk queue. Order is kept: once the disk queue holds data, everything newer
+// goes behind it.
+func (s *stream) push(a *application, p []byte) (queued, overflow bool) {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+
+	if s.dead || s.closing {
+		return false, false
+	}
+
+	n := int64(len(p))
+
+	if s.sp != nil && s.sp.pending > 0 {
+		if err := s.sp.append(p); err != nil {
+			return false, true
+		}
+		return true, false
+	}
+
+	if s.memBytes+n <= a.cfg.streamRAM && a.ramQueued.Load()+n <= a.cfg.totalRAM {
+		s.mem = append(s.mem, p)
+		s.memBytes += n
+		a.ramQueued.Add(n)
+		return true, false
+	}
+
+	if a.spill == nil {
+		return false, true
+	}
+
+	if s.sp == nil {
+		s.sp = newSpillQueue(a.spill, s.id)
+		a.spill.streams.Add(1)
+	}
+
+	if err := s.sp.append(p); err != nil {
+		return false, true
+	}
+
+	return true, false
+}
+
+// take removes the next queued data. Memory first (it is older), then disk.
+// The returned slices are valid until the next call.
+func (s *stream) take(a *application, buf [][]byte) (batch [][]byte, closing, alive bool, err error) {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+
+	if s.dead {
+		return buf[:0], false, false, nil
+	}
+
+	closing = s.closing
+	batch = buf[:0]
+
+	if len(s.mem) > 0 {
+		n, size := 0, int64(0)
+		for n < len(s.mem) {
+			l := int64(len(s.mem[n]))
+			if n > 0 && size+l > maxBatchBytes {
+				break
+			}
+			size += l
+			n++
+		}
+
+		batch = append(batch, s.mem[:n]...)
+
+		for i := 0; i < n; i++ {
+			s.mem[i] = nil // let the GC reclaim sent buffers
+		}
+
+		if n == len(s.mem) {
+			s.mem = s.mem[:0]
+		} else {
+			s.mem = s.mem[n:]
+		}
+
+		s.memBytes -= size
+		a.ramQueued.Add(-size)
+
+		return batch, closing, true, nil
+	}
+
+	if s.sp != nil && s.sp.pending > 0 {
+		if s.rbuf == nil {
+			s.rbuf = make([]byte, spillReadSize)
+		}
+
+		n, rerr := s.sp.read(s.rbuf)
+		if rerr != nil {
+			return batch, closing, true, rerr
+		}
+
+		if n > 0 {
+			batch = append(batch, s.rbuf[:n])
+		}
+	}
+
+	return batch, closing, true, nil
+}
+
+// markClosing: the origin (or tunnel) is finished. Reports whether data is
+// still queued.
+func (s *stream) markClosing() bool {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+
+	s.closing = true
+
+	return s.memBytes > 0 || (s.sp != nil && s.sp.pending > 0)
+}
+
+// abortQueue discards everything queued and frees RAM and disk.
+func (s *stream) abortQueue(a *application) {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+
+	s.dead = true
+
+	if s.memBytes > 0 {
+		a.ramQueued.Add(-s.memBytes)
+	}
+
+	s.memBytes = 0
+	s.mem = nil
+
+	if s.sp != nil {
+		s.sp.closeAll(true)
+		s.sp = nil
+	}
+
+	s.rbuf = nil
+}
+
+func (s *stream) queuedBytes() (ram, disk int64) {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+
+	ram = s.memBytes
+	if s.sp != nil {
+		disk = s.sp.pending
+	}
+
+	return
+}
+
+// ------------------------------------------------------------------- tunnel
 
 type tunnel struct {
 	app   *application
 	ws    *websocket.Conn
+	slot  int
+	flow  bool // Worker speaks handshake v3+ (credits)
 	since time.Time
 
 	done   chan struct{}
@@ -173,22 +637,63 @@ type tunnel struct {
 	writeMu sync.Mutex
 	hdr     [9]byte // guarded by writeMu
 
-	mu          sync.Mutex
-	streams     map[uint32]*stream
-	nextID      uint32
-	queuedBytes int
+	mu      sync.Mutex
+	streams map[uint32]*stream
+
+	cmu    sync.Mutex
+	cready []*stream
+	cwake  chan struct{}
+
+	// Measured tunnel throughput, used to size credit windows (creditLoop only,
+	// except rxBytes).
+	rxBytes   atomic.Int64
+	rate      float64 // bytes/second, smoothed
+	rateAt    time.Time
+	rateBytes int64
 
 	framesIn      atomic.Uint64
 	framesOut     atomic.Uint64
 	unknownCloses atomic.Uint64
 }
 
+func (t *tunnel) load() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.streams)
+}
+
+// score ranks tunnels for new streams: lower is better. Tunnels carrying bulk
+// downloads count heavily, so small requests do not queue behind them.
+func (t *tunnel) score(now time.Time) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	score := len(t.streams)
+	cutoff := now.Add(-2 * time.Second).UnixNano()
+
+	for _, s := range t.streams {
+		if s.recvTotal.Load() > bulkBytes && s.recvAt.Load() > cutoff {
+			score += 8
+		}
+	}
+
+	return score
+}
+
 type application struct {
 	secret  string
 	started time.Time
+	cfg     config // copied from the global cfg when the application is created
 
 	mu      sync.RWMutex
-	current *tunnel
+	tunnels [maxTunnelSlots]*tunnel
+
+	addMu  sync.Mutex // serialises stream creation (global stream cap)
+	rr     atomic.Uint32
+	nextID atomic.Uint32
+
+	spill     *spillManager
+	ramQueued atomic.Int64
 
 	tunnelsAccepted atomic.Uint64
 	streamsOpened   atomic.Uint64
@@ -197,19 +702,101 @@ type application struct {
 	overflowCloses  atomic.Uint64
 	userTimeouts    atomic.Uint64
 	drainedCloses   atomic.Uint64
+	windowFramesOut atomic.Uint64
+	bpStreams       atomic.Uint64
+
+	readyHist hist // OPEN -> READY, as seen by Go (includes the Worker's dial)
 }
 
-func (a *application) getTunnel() *tunnel {
+func newApplication(secret string) *application {
+	a := &application{secret: secret, started: time.Now(), cfg: cfg}
+
+	if a.cfg.spillMax > 0 {
+		m, err := newSpillManager(a.cfg.spillDir, a.cfg.spillMax, a.cfg.spillSeg)
+		if err != nil {
+			log.Printf("disk queue disabled: %v", err)
+		}
+		a.spill = m
+	}
+
+	return a
+}
+
+func (a *application) allocID() uint32 {
+	for {
+		if id := a.nextID.Add(1); id != 0 {
+			return id
+		}
+	}
+}
+
+// pickTunnel returns the connected tunnel with the lowest score (ties rotate).
+func (a *application) pickTunnel() *tunnel {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return a.current
+
+	start := int(a.rr.Add(1) % maxTunnelSlots)
+	now := time.Now()
+
+	var best *tunnel
+	bestScore := 0
+
+	for i := 0; i < maxTunnelSlots; i++ {
+		t := a.tunnels[(start+i)%maxTunnelSlots]
+		if t == nil {
+			continue
+		}
+
+		if sc := t.score(now); best == nil || sc < bestScore {
+			best, bestScore = t, sc
+		}
+	}
+
+	return best
 }
 
-// waitTunnel gives the Worker a moment to reconnect instead of failing the
+func (a *application) totalStreams() int {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	n := 0
+	for _, t := range a.tunnels {
+		if t != nil {
+			n += t.load()
+		}
+	}
+	return n
+}
+
+// newStream picks a tunnel and registers a stream on it, enforcing the global
+// stream cap. busy is true when the cap is reached.
+func (a *application) newStream(ws *websocket.Conn) (t *tunnel, s *stream, busy bool) {
+	a.addMu.Lock()
+	defer a.addMu.Unlock()
+
+	for i := 0; i < 3; i++ {
+		t = a.pickTunnel()
+		if t == nil {
+			return nil, nil, false
+		}
+
+		if a.totalStreams() >= maxStreams {
+			return t, nil, true
+		}
+
+		if s = t.addStream(ws, a.allocID()); s != nil {
+			return t, s, false
+		}
+	}
+
+	return nil, nil, false
+}
+
+// waitAnyTunnel gives the Worker a moment to reconnect instead of failing the
 // user immediately with a 503.
-func (a *application) waitTunnel(ctx context.Context, max time.Duration) *tunnel {
-	if t := a.getTunnel(); t != nil {
-		return t
+func (a *application) waitAnyTunnel(ctx context.Context, max time.Duration) bool {
+	if a.pickTunnel() != nil {
+		return true
 	}
 
 	deadline := time.NewTimer(max)
@@ -221,12 +808,12 @@ func (a *application) waitTunnel(ctx context.Context, max time.Duration) *tunnel
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return false
 		case <-deadline.C:
-			return nil
+			return false
 		case <-tick.C:
-			if t := a.getTunnel(); t != nil {
-				return t
+			if a.pickTunnel() != nil {
+				return true
 			}
 		}
 	}
@@ -239,15 +826,14 @@ func (t *tunnel) shutdown() {
 
 		a := t.app
 		a.mu.Lock()
-		if a.current == t {
-			a.current = nil
+		if a.tunnels[t.slot] == t {
+			a.tunnels[t.slot] = nil
 		}
 		a.mu.Unlock()
 
 		t.mu.Lock()
 		all := t.streams
 		t.streams = make(map[uint32]*stream)
-		t.queuedBytes = 0
 		t.mu.Unlock()
 
 		// Only streams of this tunnel. Data already received is still
@@ -259,25 +845,16 @@ func (t *tunnel) shutdown() {
 }
 
 // drainStream marks a stream (already removed from t.streams) as finished.
-// Its writer flushes whatever is queued and then closes the user's socket.
+// Its writer flushes whatever is queued - RAM and disk - and then closes the
+// user's socket. A user that stops reading is dropped by the write timeout.
 func (t *tunnel) drainStream(s *stream) {
-	t.mu.Lock()
-	s.closing = true
-	pending := len(s.queue) > 0
-	t.mu.Unlock()
+	pending := s.markClosing()
 
 	s.remoteClosed.Store(true)
 	s.wake()
 
 	if pending {
 		t.app.drainedCloses.Add(1)
-		// Guard against a user that never reads.
-		time.AfterFunc(drainTimeout, func() {
-			// The stream was already removed by remoteClose. If the peer is
-			// not reading, discard its remaining queue and release the tunnel-
-			// wide byte budget before closing it.
-			t.abortStream(s, false)
-		})
 	}
 }
 
@@ -306,7 +883,7 @@ func (t *tunnel) write(kind byte, id uint32, payload []byte) error {
 }
 
 func (t *tunnel) writeLocked(kind byte, id uint32, payload []byte) error {
-	if err := t.ws.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+	if err := t.ws.SetWriteDeadline(time.Now().Add(t.app.cfg.tunnelWriteTimeout)); err != nil {
 		return err
 	}
 
@@ -331,7 +908,7 @@ func (t *tunnel) writeLocked(kind byte, id uint32, payload []byte) error {
 	return err
 }
 
-func (t *tunnel) addStream(ws *websocket.Conn) *stream {
+func (t *tunnel) addStream(ws *websocket.Conn, id uint32) *stream {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -341,68 +918,52 @@ func (t *tunnel) addStream(ws *websocket.Conn) *stream {
 	default:
 	}
 
-	if len(t.streams) >= maxStreams {
+	if t.streams[id] != nil {
 		return nil
 	}
 
-	for {
-		t.nextID++
-		if t.nextID != 0 && t.streams[t.nextID] == nil {
-			break
-		}
-	}
-
 	s := &stream{
-		id:     t.nextID,
+		id:     id,
 		ws:     ws,
+		opened: time.Now(),
 		ready:  make(chan struct{}),
 		done:   make(chan struct{}),
 		notify: make(chan struct{}, 1),
+		window: initialWindow,
 	}
 
-	t.streams[s.id] = s
+	t.streams[id] = s
 	return s
 }
 
 // closeStream aborts a stream right now; queued data is discarded. Use it for
-// local failures (user gone, overflow, write error). Remote closes go through
-// remoteClose, which flushes first.
+// local failures (user gone, queue exhausted, write error). Remote closes go
+// through remoteClose, which flushes first.
 func (t *tunnel) closeStream(id uint32, notify bool) {
 	t.mu.Lock()
+
 	s := t.streams[id]
-	t.mu.Unlock()
 	if s != nil {
-		t.abortStream(s, notify)
+		delete(t.streams, id)
 	}
-}
 
-// abortStream releases queued data even when remoteClose already removed the
-// stream from the map. This avoids stale tunnel-wide queue accounting when a
-// slow or disconnected client cannot drain the final response.
-func (t *tunnel) abortStream(s *stream, notify bool) {
-	t.mu.Lock()
-	wasRegistered := t.streams[s.id] == s
-	if wasRegistered {
-		delete(t.streams, s.id)
-	}
-	t.queuedBytes -= s.queuedBytes
-	if t.queuedBytes < 0 {
-		t.queuedBytes = 0
-	}
-	s.queuedBytes = 0
-	s.queue = nil
 	t.mu.Unlock()
 
+	// Unknown or already-closed streams never produce another CLOSE.
+	if s == nil {
+		return
+	}
+
+	s.abortQueue(t.app)
 	s.stop()
-	if notify && wasRegistered {
-		_ = t.write(frameClose, s.id, nil)
+
+	if notify {
+		_ = t.write(frameClose, id, nil)
 	}
 }
 
 // remoteClose handles a CLOSE from the Worker. It is never echoed back, and
-// data that arrived before it is still delivered. Previously the user socket
-// was cut immediately, which truncated responses whenever the origin closed
-// right after sending its last bytes.
+// data that arrived before it is still delivered.
 func (t *tunnel) remoteClose(id uint32) {
 	t.mu.Lock()
 	s := t.streams[id]
@@ -419,82 +980,188 @@ func (t *tunnel) remoteClose(id uint32) {
 	t.drainStream(s)
 }
 
-// enqueue never blocks: a slow user must not stall the shared tunnel reader.
-// The queue is limited by bytes only.
+// enqueue never blocks on the user: a slow user must not stall the shared
+// tunnel reader. (It may write to disk, which is far faster than any network.)
 func (t *tunnel) enqueue(id uint32, payload []byte) {
 	if len(payload) == 0 {
 		return
 	}
 
 	t.mu.Lock()
-
 	s := t.streams[id]
+	t.mu.Unlock()
+
 	if s == nil {
-		t.mu.Unlock()
 		return
 	}
 
-	if s.queuedBytes+len(payload) > maxStreamQueueBytes ||
-		t.queuedBytes+len(payload) > maxTunnelQueueBytes {
-		t.mu.Unlock()
+	queued, overflow := s.push(t.app, payload)
+
+	if overflow {
+		ram, disk := s.queuedBytes()
 		t.app.overflowCloses.Add(1)
+		log.Printf(
+			"stream %d closed: RAM and disk queues are full (stream holds %d MB RAM, %d MB disk; disk used %d MB of %d MB)",
+			id, ram>>20, disk>>20,
+			t.app.spillUsed()>>20, t.app.cfg.spillMax>>20,
+		)
 		t.closeStream(id, true)
 		return
 	}
 
-	s.queue = append(s.queue, payload)
-	s.queuedBytes += len(payload)
-	t.queuedBytes += len(payload)
+	if !queued {
+		return
+	}
 
+	s.recvTotal.Add(int64(len(payload)))
+	s.recvAt.Store(time.Now().UnixNano())
+	s.wake()
+
+	// Without real backpressure, credit is returned as soon as the data is
+	// safely queued here, so a slow user never holds up the tunnel.
+	if !s.bp.Load() {
+		t.addCredit(s, len(payload))
+	}
+}
+
+func (a *application) spillUsed() int64 {
+	if a.spill == nil {
+		return 0
+	}
+	return a.spill.used.Load()
+}
+
+// addCredit records bytes that can be granted back to the Worker. Grants are
+// sent by creditLoop in coalesced WINDOW frames.
+func (t *tunnel) addCredit(s *stream, n int) {
+	if !t.flow || n <= 0 {
+		return
+	}
+
+	after := s.creditPending.Add(int64(n))
+
+	if after-int64(n) < creditThreshold && after >= creditThreshold {
+		t.cmu.Lock()
+		t.cready = append(t.cready, s)
+		t.cmu.Unlock()
+
+		select {
+		case t.cwake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// sampleRate updates the smoothed tunnel throughput (at most every 200 ms).
+func (t *tunnel) sampleRate(now time.Time) {
+	if t.rateAt.IsZero() {
+		t.rateAt, t.rateBytes = now, t.rxBytes.Load()
+		return
+	}
+
+	dt := now.Sub(t.rateAt)
+	if dt < 200*time.Millisecond {
+		return
+	}
+
+	cur := t.rxBytes.Load()
+	inst := float64(cur-t.rateBytes) / dt.Seconds()
+
+	t.rate = 0.7*t.rate + 0.3*inst
+	t.rateAt, t.rateBytes = now, cur
+}
+
+// windowLimit is how many bytes one stream may have in flight: about 0.3 s of
+// what the tunnel can carry, shared between the bulk streams on it. A larger
+// window only adds queueing delay for everyone else on the tunnel.
+func (t *tunnel) windowLimit(now time.Time) int64 {
+	t.mu.Lock()
+	bulk := 0
+	cutoff := now.Add(-time.Second).UnixNano()
+	for _, s := range t.streams {
+		if s.recvTotal.Load() > bulkBytes && s.recvAt.Load() > cutoff {
+			bulk++
+		}
+	}
 	t.mu.Unlock()
 
-	s.wake()
-}
-
-// takeBatch removes queued messages and returns them in buf's storage.
-func (t *tunnel) takeBatch(s *stream, buf [][]byte) (batch [][]byte, closing, alive bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if t.streams[s.id] != s && !s.closing {
-		return buf[:0], false, false
+	if bulk < 1 {
+		bulk = 1
 	}
 
-	closing = s.closing
+	limit := int64(t.rate*0.3) / int64(bulk)
 
-	n, size := 0, 0
-	for n < len(s.queue) {
-		l := len(s.queue[n])
-		if n > 0 && size+l > maxBatchBytes {
-			break
+	if limit < initialWindow {
+		limit = initialWindow
+	}
+
+	if limit > maxWindow {
+		limit = maxWindow
+	}
+
+	return limit
+}
+
+func (t *tunnel) creditLoop() {
+	for {
+		select {
+		case <-t.done:
+			return
+		case <-t.cwake:
 		}
-		size += l
-		n++
+
+		t.cmu.Lock()
+		ready := t.cready
+		t.cready = nil
+		t.cmu.Unlock()
+
+		now := time.Now()
+		t.sampleRate(now)
+		limit := t.windowLimit(now)
+
+		for _, s := range ready {
+			if s.remoteClosed.Load() {
+				continue
+			}
+
+			n := s.creditPending.Swap(0)
+			if n <= 0 {
+				continue
+			}
+
+			grant := n
+
+			// The window follows the tunnel: it grows for a sustained download
+			// on a fast tunnel and shrinks (credit is withheld) when the tunnel
+			// is the bottleneck, so small requests do not queue behind it.
+			if s.window < limit {
+				extra := min64(n, limit-s.window)
+				s.window += extra
+				grant += extra
+			} else if s.window > limit {
+				cut := min64(n, s.window-limit)
+				s.window -= cut
+				grant -= cut
+			}
+
+			if grant <= 0 {
+				continue
+			}
+
+			var b [4]byte
+			binary.BigEndian.PutUint32(b[:], uint32(grant))
+
+			if err := t.write(frameWindow, s.id, b[:]); err != nil {
+				return
+			}
+
+			t.app.windowFramesOut.Add(1)
+		}
 	}
-
-	batch = append(buf[:0], s.queue[:n]...)
-
-	for i := 0; i < n; i++ {
-		s.queue[i] = nil // let the GC reclaim sent buffers
-	}
-
-	if n == len(s.queue) {
-		s.queue = s.queue[:0] // keep capacity
-	} else {
-		s.queue = s.queue[n:]
-	}
-
-	s.queuedBytes -= size
-	t.queuedBytes -= size
-	if t.queuedBytes < 0 {
-		t.queuedBytes = 0
-	}
-
-	return batch, closing, true
 }
 
-func writeBatch(ws *websocket.Conn, batch [][]byte) error {
-	if err := ws.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+func writeBatch(ws *websocket.Conn, batch [][]byte, timeout time.Duration) error {
+	if err := ws.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
 		return err
 	}
 
@@ -519,6 +1186,10 @@ func writeBatch(ws *websocket.Conn, batch [][]byte) error {
 
 // userWriter is the only writer of the user's socket.
 func (t *tunnel) userWriter(s *stream) {
+	a := t.app
+
+	defer s.abortQueue(a) // frees RAM and disk however this ends
+
 	ping := time.NewTicker(userPingEvery)
 	defer ping.Stop()
 
@@ -533,10 +1204,11 @@ func (t *tunnel) userWriter(s *stream) {
 			err := s.ws.WriteControl(
 				websocket.PingMessage,
 				nil,
-				time.Now().Add(writeTimeout),
+				time.Now().Add(controlWriteTimeout),
 			)
 			if err != nil {
-				t.abortStream(s, true)
+				t.closeStream(s.id, true)
+				s.stop()
 				return
 			}
 
@@ -549,16 +1221,37 @@ func (t *tunnel) userWriter(s *stream) {
 				}
 
 				var closing, alive bool
-				batch, closing, alive = t.takeBatch(s, batch)
+				var err error
+
+				batch, closing, alive, err = s.take(a, batch)
+
+				if err != nil {
+					log.Printf("stream %d: disk queue error: %v", s.id, err)
+					t.closeStream(s.id, true)
+					s.stop()
+					return
+				}
 
 				if !alive {
 					return
 				}
 
 				if len(batch) > 0 {
-					if err := writeBatch(s.ws, batch); err != nil {
-						t.abortStream(s, true)
+					size := 0
+					for _, p := range batch {
+						size += len(p)
+					}
+
+					if err := writeBatch(s.ws, batch, a.cfg.userWriteTimeout); err != nil {
+						t.closeStream(s.id, true)
+						s.stop()
 						return
+					}
+
+					// With real backpressure the Worker only gets credit once
+					// the user has the data.
+					if s.bp.Load() && !s.remoteClosed.Load() {
+						t.addCredit(s, size)
 					}
 
 					continue // look again: more data, or finished meanwhile
@@ -590,7 +1283,7 @@ func (t *tunnel) pinger() {
 			err := t.ws.WriteControl(
 				websocket.PingMessage,
 				nil,
-				time.Now().Add(writeTimeout),
+				time.Now().Add(controlWriteTimeout),
 			)
 			if err != nil {
 				t.shutdown()
@@ -611,6 +1304,7 @@ func (t *tunnel) run() error {
 	})
 
 	go t.pinger()
+	go t.creditLoop()
 
 	lastRefresh := time.Now()
 
@@ -637,10 +1331,20 @@ func (t *tunnel) run() error {
 		}
 
 		t.framesIn.Add(1)
+		t.rxBytes.Add(int64(len(data)))
 
 		switch kind {
 		case frameData:
 			t.enqueue(id, payload)
+
+		case frameFlags:
+			t.mu.Lock()
+			s := t.streams[id]
+			t.mu.Unlock()
+
+			if s != nil && payload[0]&flagBackpressure != 0 && !s.bp.Swap(true) {
+				t.app.bpStreams.Add(1)
+			}
 
 		case frameReady:
 			t.mu.Lock()
@@ -650,6 +1354,7 @@ func (t *tunnel) run() error {
 			if s != nil {
 				s.readyOnce.Do(func() {
 					close(s.ready)
+					t.app.readyHist.observe(time.Since(s.opened))
 				})
 			}
 
@@ -670,6 +1375,8 @@ func (t *tunnel) run() error {
 		}
 	}
 }
+
+// ------------------------------------------------------------- HTTP handlers
 
 // authorized checks the Bearer header. With allowQuery it also accepts
 // ?key=<secret>, because a browser cannot send an Authorization header.
@@ -708,18 +1415,43 @@ func requireWS(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// handleTunnelPath: a WebSocket upgrade is the Worker's tunnel; a plain GET
+// (a browser) is answered with /health, if ?key= is right. This path is known
+// to reach this program, unlike other paths that a reverse proxy may filter.
+func (a *application) handleTunnelPath(w http.ResponseWriter, r *http.Request) {
+	if websocket.IsWebSocketUpgrade(r) {
+		a.authorized(a.handleTunnel, false)(w, r)
+		return
+	}
+
+	a.authorized(a.handleHealth, true)(w, r)
+}
+
 func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	if !requireWS(w, r) {
 		return
 	}
 
-	if r.Header.Get("X-Tunnel-Version") != "2" {
+	version := r.Header.Get("X-Tunnel-Version")
+	if version != "2" && version != "3" && version != "4" {
 		http.Error(
 			w,
-			"deploy the v2 Worker and Go relay together",
+			"deploy the matching Worker and Go relay together",
 			http.StatusConflict,
 		)
 		return
+	}
+
+	slot := 0
+	if version != "2" {
+		if v := r.Header.Get("X-Tunnel-Slot"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 || n >= maxTunnelSlots {
+				http.Error(w, "bad tunnel slot", http.StatusBadRequest)
+				return
+			}
+			slot = n
+		}
 	}
 
 	ws, err := tunnelUpgrader.Upgrade(w, r, nil)
@@ -730,28 +1462,32 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	t := &tunnel{
 		app:     a,
 		ws:      ws,
+		slot:    slot,
+		flow:    version != "2",
 		since:   time.Now(),
 		done:    make(chan struct{}),
 		streams: make(map[uint32]*stream),
+		cwake:   make(chan struct{}, 1),
 	}
 
 	a.mu.Lock()
-	old := a.current
-	a.current = t
+	old := a.tunnels[slot]
+	a.tunnels[slot] = t
 	a.mu.Unlock()
 
 	if old != nil {
-		log.Print("Replacing previous tunnel")
+		log.Printf("Tunnel %d: replacing previous connection", slot)
 		old.shutdown()
 	}
 
 	a.tunnelsAccepted.Add(1)
-	log.Printf("Tunnel connected (v2) from %s", r.RemoteAddr)
+	log.Printf("Tunnel %d connected (v%s) from %s", slot, version, clientAddr(r))
 
 	err = t.run()
 
 	log.Printf(
-		"Tunnel disconnected after %s: %v",
+		"Tunnel %d disconnected after %s: %v",
+		slot,
 		time.Since(t.since).Round(time.Second),
 		err,
 	)
@@ -762,8 +1498,7 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	t := a.waitTunnel(r.Context(), tunnelWaitTime)
-	if t == nil {
+	if !a.waitAnyTunnel(r.Context(), tunnelWaitTime) {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "tunnel unavailable", http.StatusServiceUnavailable)
 		return
@@ -780,9 +1515,11 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 		return ws.SetReadDeadline(time.Now().Add(userReadTimeout))
 	})
 
-	s := t.addStream(ws)
+	t, s, busy := a.newStream(ws)
 	if s == nil {
-		a.busyRejects.Add(1)
+		if busy {
+			a.busyRejects.Add(1)
+		}
 		_ = ws.WriteControl(
 			websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "busy"),
@@ -795,28 +1532,28 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 	a.streamsOpened.Add(1)
 
 	defer s.stop() // runs last: guarantees the socket is closed
-	defer t.abortStream(s, true)
+	defer t.closeStream(s.id, true)
 	go t.userWriter(s)
+
+	// The origin must report READY in time, but we no longer wait for it
+	// before reading the user's first bytes.
+	readyTimer := time.AfterFunc(readyTimeout, func() {
+		select {
+		case <-s.ready:
+		default:
+			a.readyTimeouts.Add(1)
+			s.stop()
+		}
+	})
+	defer readyTimer.Stop()
 
 	if err := t.write(frameOpen, s.id, nil); err != nil {
 		return
 	}
 
-	timer := time.NewTimer(readyTimeout)
-	defer timer.Stop()
-
-	select {
-	case <-s.ready:
-	case <-s.done:
-		return
-	case <-timer.C:
-		a.readyTimeouts.Add(1)
-		return
-	}
-
+	preReady := 0
 	lastRefresh := time.Now()
 
-	// Do not read client payload until the origin is connected.
 	for {
 		kind, data, err := ws.ReadMessage()
 		if err != nil {
@@ -846,6 +1583,22 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		// Pipelining: forward early bytes without waiting for READY, up to a
+		// small budget; beyond it, wait for the origin.
+		select {
+		case <-s.ready:
+		default:
+			if preReady+len(data) > maxPreReadyBytes {
+				select {
+				case <-s.ready:
+				case <-s.done:
+					return
+				}
+			} else {
+				preReady += len(data)
+			}
+		}
+
 		// Split big uploads so other streams can interleave on the tunnel.
 		for len(data) > 0 {
 			n := len(data)
@@ -862,45 +1615,96 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *application) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	result := map[string]any{
-		"version":         "2r4",
-		"tunnel":          "disconnected",
-		"streams":         0,
-		"uptimeSeconds":   int(time.Since(a.started).Seconds()),
-		"tunnelsAccepted": a.tunnelsAccepted.Load(),
-		"streamsOpened":   a.streamsOpened.Load(),
-		"busyRejects":     a.busyRejects.Load(),
-		"readyTimeouts":   a.readyTimeouts.Load(),
-		"overflowCloses":  a.overflowCloses.Load(),
-		"userTimeouts":    a.userTimeouts.Load(),
-		"drainedCloses":   a.drainedCloses.Load(),
+func (a *application) summary() (tunnels, streams int, ram int64) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	for _, t := range a.tunnels {
+		if t == nil {
+			continue
+		}
+		tunnels++
+		streams += t.load()
 	}
 
-	if t := a.getTunnel(); t != nil {
-		t.mu.Lock()
-		result["streams"] = len(t.streams)
-		result["queuedBytes"] = t.queuedBytes
-		t.mu.Unlock()
+	return tunnels, streams, a.ramQueued.Load()
+}
 
-		result["tunnel"] = "connected"
-		result["tunnelAgeSeconds"] = int(time.Since(t.since).Seconds())
-		result["framesIn"] = t.framesIn.Load()
-		result["framesOut"] = t.framesOut.Load()
-		result["unknownCloses"] = t.unknownCloses.Load()
+func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
+	log.Printf("health requested from %s", clientAddr(r))
+
+	tunnels, streams, ram := a.summary()
+
+	perTunnel := []map[string]any{}
+
+	a.mu.RLock()
+	for i, t := range a.tunnels {
+		if t == nil {
+			continue
+		}
+
+		perTunnel = append(perTunnel, map[string]any{
+			"slot":          i,
+			"ageSeconds":    int(time.Since(t.since).Seconds()),
+			"streams":       t.load(),
+			"flowControl":   t.flow,
+			"framesIn":      t.framesIn.Load(),
+			"framesOut":     t.framesOut.Load(),
+			"unknownCloses": t.unknownCloses.Load(),
+		})
+	}
+	a.mu.RUnlock()
+
+	spill := map[string]any{"enabled": a.spill != nil}
+	if a.spill != nil {
+		spill["dir"] = a.spill.dir
+		spill["usedMB"] = a.spill.used.Load() >> 20
+		spill["peakMB"] = a.spill.peak.Load() >> 20
+		spill["maxMB"] = a.spill.max >> 20
+		spill["streamsThatSpilled"] = a.spill.streams.Load()
+		spill["totalSpilledMB"] = a.spill.totalSpilled.Load() >> 20
+		spill["errors"] = a.spill.errors.Load()
+	}
+
+	result := map[string]any{
+		"version":             "2r5",
+		"tunnel":              map[bool]string{true: "connected", false: "disconnected"}[tunnels > 0],
+		"tunnelsConnected":    tunnels,
+		"tunnels":             perTunnel,
+		"streams":             streams,
+		"maxStreams":          maxStreams,
+		"ramQueuedMB":         ram >> 20,
+		"ramCapMB":            a.cfg.totalRAM >> 20,
+		"streamRamCapMB":      a.cfg.streamRAM >> 20,
+		"diskQueue":           spill,
+		"uptimeSeconds":       int(time.Since(a.started).Seconds()),
+		"tunnelsAccepted":     a.tunnelsAccepted.Load(),
+		"streamsOpened":       a.streamsOpened.Load(),
+		"backpressureStreams": a.bpStreams.Load(),
+		"busyRejects":         a.busyRejects.Load(),
+		"readyTimeouts":       a.readyTimeouts.Load(),
+		"overflowCloses":      a.overflowCloses.Load(),
+		"userTimeouts":        a.userTimeouts.Load(),
+		"drainedCloses":       a.drainedCloses.Load(),
+		"windowFramesOut":     a.windowFramesOut.Load(),
+		"readyTime":           a.readyHist.snapshot(),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(result)
+
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(result)
 }
 
 func (a *application) handler() http.Handler {
 	mux := http.NewServeMux()
 
-	mux.HandleFunc(tunnelPath, a.authorized(a.handleTunnel, false))
+	mux.HandleFunc(tunnelPath, a.handleTunnelPath)
 	mux.HandleFunc(publicWSPath, a.handlePublic)
 	mux.HandleFunc("/__tunnel/health", a.authorized(a.handleHealth, true))
+	mux.HandleFunc("/health", a.authorized(a.handleHealth, true))
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" && r.Method == http.MethodGet {
@@ -913,13 +1717,109 @@ func (a *application) handler() http.Handler {
 	return mux
 }
 
+// logStats prints a one-line summary every minute, so the console shows what
+// the relay is doing without opening /health.
+func (a *application) logStats() {
+	ticker := time.NewTicker(statsLogEvery)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		tunnels, streams, ram := a.summary()
+		if tunnels == 0 && streams == 0 {
+			continue
+		}
+
+		log.Printf(
+			"stats: tunnels=%d streams=%d ramMB=%d diskMB=%d opened=%d busy=%d readyTimeouts=%d overflow=%d userTimeouts=%d",
+			tunnels, streams, ram>>20, a.spillUsed()>>20,
+			a.streamsOpened.Load(), a.busyRejects.Load(),
+			a.readyTimeouts.Load(), a.overflowCloses.Load(),
+			a.userTimeouts.Load(),
+		)
+	}
+}
+
+// ------------------------------------------------------------------- startup
+
+func envInt(name string, def int64) int64 {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return def
+	}
+
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		log.Printf("ignoring bad %s=%q", name, v)
+		return def
+	}
+
+	return n
+}
+
+func memAvailable() int64 {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "MemAvailable:") {
+			f := strings.Fields(line)
+			if len(f) >= 2 {
+				kb, _ := strconv.ParseInt(f[1], 10, 64)
+				return kb * 1024
+			}
+		}
+	}
+
+	return 0
+}
+
+// loadConfig derives the queue limits from the machine and the environment:
+//
+//	RAM_QUEUE_MB   RAM for queued downloads, all streams (default: 25% of free RAM, 64-768)
+//	SPILL_MAX_MB   disk for queued downloads (default 4096, 0 = off)
+//	SPILL_DIR      where relay-spill/ is created (default: the system temp dir)
+func loadConfig() {
+	total := int64(128 << 20)
+	if avail := memAvailable(); avail > 0 {
+		total = avail / 4
+		if total < 64<<20 {
+			total = 64 << 20
+		}
+		if total > 768<<20 {
+			total = 768 << 20
+		}
+	}
+
+	if mb := envInt("RAM_QUEUE_MB", 0); mb > 0 {
+		total = mb << 20
+	}
+
+	cfg.totalRAM = total
+	cfg.spillMax = envInt("SPILL_MAX_MB", 4096) << 20
+
+	base := os.Getenv("SPILL_DIR")
+	if base == "" {
+		base = os.TempDir()
+	}
+	cfg.spillDir = filepath.Join(base, "relay-spill")
+
+	if cfg.spillMax > 0 {
+		cfg.streamRAM = min64(16<<20, total/4)
+	} else {
+		// No disk queue: RAM is the only buffer, so let one stream use half.
+		cfg.streamRAM = min64(total/2, 512<<20)
+	}
+}
+
 func main() {
-	// Keep the original setup: TUNNEL_SECRET may override the built-in value,
-	// but no additional secret configuration is required for the existing deployment.
+	// The existing secret is built in. An override is optional.
 	secret := os.Getenv("TUNNEL_SECRET")
 	if secret == "" {
 		secret = tunnelSecret
 	}
+
 	if len(secret) < 32 {
 		log.Fatal("Tunnel secret must contain at least 32 characters")
 	}
@@ -929,7 +1829,28 @@ func main() {
 		port = "80"
 	}
 
-	app := &application{secret: secret, started: time.Now()}
+	loadConfig()
+
+	app := newApplication(secret)
+
+	if cfg.spillMax > 0 && app.spill == nil {
+		// The disk queue could not be created: RAM is the only buffer now.
+		app.cfg.streamRAM = min64(app.cfg.totalRAM/2, 512<<20)
+		log.Printf("disk queue unavailable; one stream may now queue up to %d MB in RAM", app.cfg.streamRAM>>20)
+	}
+
+	go app.logStats()
+
+	// Remove the disk queue on a clean stop.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sig
+		if app.spill != nil {
+			_ = os.RemoveAll(app.spill.dir)
+		}
+		os.Exit(0)
+	}()
 
 	server := &http.Server{
 		Addr:              ":" + port,
@@ -939,10 +1860,20 @@ func main() {
 		MaxHeaderBytes:    16 * 1024,
 	}
 
+	diskInfo := "off"
+	if app.spill != nil {
+		diskInfo = fmt.Sprintf("%d MB in %s", cfg.spillMax>>20, cfg.spillDir)
+	}
+
 	log.Printf(
-		"v2 reverse relay on %s; public path %s",
+		"relay r5 on %s; public path %s; tunnel path %s; max streams %d; queue RAM %d MB (%d MB per stream), disk queue %s",
 		server.Addr,
 		publicWSPath,
+		tunnelPath,
+		maxStreams,
+		cfg.totalRAM>>20,
+		cfg.streamRAM>>20,
+		diskInfo,
 	)
 
 	log.Fatal(server.ListenAndServe())
