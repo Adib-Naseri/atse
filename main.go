@@ -24,6 +24,26 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// Revision 6 - what the logs of revision 5 showed, and what this does about it:
+//
+//  - Tunnel health. The relay now pings every tunnel every 3 seconds and
+//    measures the round trip. A tunnel that has been silent for 8 s is
+//    "suspect" and gets no new streams (before, a stalled tunnel kept
+//    receiving them and every one of them waited for the 15 s READY timeout);
+//    one silent for 30 s is closed. A ping unanswered for 3 s counts at once. /health shows rtt/idle/suspect per tunnel.
+//  - Upload flow control. A stream may only have a limited amount of upload
+//    data in flight to the Worker (about 0.3 s of what the tunnel carries, 512 KB
+//    to 4 MB). The Worker returns credit as it passes data on to the origin and
+//    holds it back while the origin is congested, so a big upload can no longer
+//    flood the tunnel (delaying every new connection behind it) or pile up in
+//    the Worker's memory, and the phone is slowed by real TCP backpressure.
+//  - The relay can wake the Worker: with WORKER_START_URL set it calls the
+//    Worker's /start when no tunnel is connected, instead of waiting for the
+//    Worker's own reconnect timer or cron.
+//  - /health keeps a history (recentEvents) of tunnel connects, disconnects
+//    and their reasons, so a problem that is over can still be diagnosed.
+//  - READY timeout 15 s -> 9 s.
+//
 // Revision 5 - why large downloads used to die ("unexpected end of stream"):
 //
 // Nothing on this path can tell the origin to slow down, so when a download is
@@ -63,7 +83,7 @@ const (
 	frameClose  byte = 3
 	framePing   byte = 4
 	framePong   byte = 5
-	frameWindow byte = 6 // Go -> Worker: payload = uint32 credit (bytes)
+	frameWindow byte = 6 // payload = uint32 credit (bytes). Go -> Worker: download credit. Worker -> Go: upload credit.
 	frameReady  byte = 7
 	frameFlags  byte = 8 // Worker -> Go: payload = 1 byte of flags
 
@@ -99,14 +119,20 @@ const (
 	// 0 = off: every origin message is forwarded as its own message.
 	maxBatchBytes = 0
 
-	readyTimeout   = 15 * time.Second
+	readyTimeout   = 9 * time.Second
 	tunnelWaitTime = 3 * time.Second
 
 	tunnelPingEvery   = 20 * time.Second
-	tunnelReadTimeout = 75 * time.Second
+	tunnelReadTimeout = 35 * time.Second
 
 	userPingEvery   = 30 * time.Second
 	userReadTimeout = 10 * time.Minute
+
+	// Upload credit window (bytes in flight to the Worker per stream).
+	upMinWindow = initialWindow
+	upMaxWindow = maxWindow
+
+	monitorEvery = 200 * time.Millisecond
 
 	controlWriteTimeout = 10 * time.Second
 	deadlineRefresh     = time.Second
@@ -128,6 +154,22 @@ type config struct {
 	// but alive phone must not lose its download.
 	userWriteTimeout   time.Duration
 	tunnelWriteTimeout time.Duration
+
+	// Tunnel health: ping interval, silence after which a tunnel gets no new
+	// streams, silence after which it is closed.
+	appPingEvery time.Duration
+	suspectAfter time.Duration
+	deadAfter    time.Duration
+
+	// A ping that has had no answer (and nothing else has arrived) for this
+	// long makes the tunnel suspect right away.
+	pingOverdue time.Duration
+
+	// An upload that gets no credit for this long is dropped.
+	upStallTimeout time.Duration
+
+	// Optional: Worker /start URL, called when no tunnel is connected.
+	workerStartURL string
 }
 
 var cfg = config{
@@ -136,6 +178,11 @@ var cfg = config{
 	spillSeg:           32 << 20,
 	userWriteTimeout:   2 * time.Minute,
 	tunnelWriteTimeout: 30 * time.Second,
+	appPingEvery:       3 * time.Second,
+	suspectAfter:       8 * time.Second,
+	deadAfter:          30 * time.Second,
+	pingOverdue:        3 * time.Second,
+	upStallTimeout:     2 * time.Minute,
 }
 
 var errClosed = errors.New("tunnel or stream closed")
@@ -165,7 +212,7 @@ func decodeFrame(data []byte) (byte, uint32, []byte, bool) {
 	id := binary.BigEndian.Uint32(data[1:5])
 
 	switch kind {
-	case frameOpen, frameData, frameClose, frameReady, frameFlags:
+	case frameOpen, frameData, frameClose, frameReady, frameFlags, frameWindow:
 		if id == 0 {
 			return 0, 0, nil, false
 		}
@@ -181,6 +228,10 @@ func decodeFrame(data []byte) (byte, uint32, []byte, bool) {
 	case frameData:
 	case frameFlags:
 		if len(data) != 10 {
+			return 0, 0, nil, false
+		}
+	case frameWindow:
+		if len(data) != 13 {
 			return 0, 0, nil, false
 		}
 	default:
@@ -446,6 +497,12 @@ type stream struct {
 	recvTotal atomic.Int64
 	recvAt    atomic.Int64 // unix nanos of the last DATA frame
 
+	// Upload flow control (user -> Worker).
+	upInflight atomic.Int64 // bytes sent to the Worker and not yet credited back
+	upSent     atomic.Int64
+	upAt       atomic.Int64 // unix nanos of the last upload chunk
+	upWake     chan struct{}
+
 	readyOnce sync.Once
 	stopOnce  sync.Once
 }
@@ -625,11 +682,26 @@ func (s *stream) queuedBytes() (ram, disk int64) {
 // ------------------------------------------------------------------- tunnel
 
 type tunnel struct {
-	app   *application
-	ws    *websocket.Conn
-	slot  int
-	flow  bool // Worker speaks handshake v3+ (credits)
-	since time.Time
+	app    *application
+	ws     *websocket.Conn
+	slot   int
+	flow   bool // Worker speaks handshake v3+ (download credits)
+	upFlow bool // Worker speaks handshake v5 (upload credits)
+	since  time.Time
+
+	// Health, measured by monitor().
+	lastRx   atomic.Int64 // unix nanos of the last frame from the Worker
+	pingSent atomic.Int64
+	rttNs    atomic.Int64 // smoothed ping round trip
+
+	// Upload credit accounting (monitor only, except the atomics).
+	ackBytes atomic.Int64 // upload credit returned by the Worker
+	ackRate  float64
+	ackAt    time.Time
+	ackPrev  int64
+	upLimit  atomic.Int64 // per-stream upload window right now
+
+	readyTimeouts atomic.Uint64
 
 	done   chan struct{}
 	stopOn sync.Once
@@ -656,6 +728,26 @@ type tunnel struct {
 	unknownCloses atomic.Uint64
 }
 
+// suspect: nothing has been heard from the Worker for a while (it answers our
+// pings every few seconds), so this tunnel is probably stalled.
+func (t *tunnel) suspect(now time.Time) bool {
+	last := t.lastRx.Load()
+
+	if now.Sub(time.Unix(0, last)) > t.app.cfg.suspectAfter {
+		return true
+	}
+
+	// A ping went out, nothing has come back since: do not wait for the
+	// longer silence limit.
+	if sent := t.pingSent.Load(); sent != 0 &&
+		last < sent &&
+		now.UnixNano()-sent > t.app.cfg.pingOverdue.Nanoseconds() {
+		return true
+	}
+
+	return false
+}
+
 func (t *tunnel) load() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -671,6 +763,10 @@ func (t *tunnel) score(now time.Time) int {
 	score := len(t.streams)
 	cutoff := now.Add(-2 * time.Second).UnixNano()
 
+	if t.suspect(now) {
+		score += 10000 // only if every tunnel is suspect
+	}
+
 	for _, s := range t.streams {
 		if s.recvTotal.Load() > bulkBytes && s.recvAt.Load() > cutoff {
 			score += 8
@@ -678,6 +774,38 @@ func (t *tunnel) score(now time.Time) int {
 	}
 
 	return score
+}
+
+// eventLog keeps the last events (tunnel connects and drops, ...) for /health,
+// so a problem that is over can still be diagnosed.
+type eventLog struct {
+	mu    sync.Mutex
+	items []string
+}
+
+func (e *eventLog) add(msg string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.items = append(e.items, time.Now().UTC().Format("01-02 15:04:05Z ")+msg)
+
+	if len(e.items) > 60 {
+		e.items = e.items[len(e.items)-60:]
+	}
+}
+
+func (e *eventLog) snapshot() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	return append([]string(nil), e.items...)
+}
+
+// event logs a line and remembers it for /health.
+func (a *application) event(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	log.Print(msg)
+	a.events.add(msg)
 }
 
 type application struct {
@@ -704,6 +832,11 @@ type application struct {
 	drainedCloses   atomic.Uint64
 	windowFramesOut atomic.Uint64
 	bpStreams       atomic.Uint64
+	upStalls        atomic.Uint64
+	kicks           atomic.Uint64
+	deadTunnels     atomic.Uint64
+
+	events eventLog
 
 	readyHist hist // OPEN -> READY, as seen by Go (includes the Worker's dial)
 }
@@ -929,6 +1062,7 @@ func (t *tunnel) addStream(ws *websocket.Conn, id uint32) *stream {
 		ready:  make(chan struct{}),
 		done:   make(chan struct{}),
 		notify: make(chan struct{}, 1),
+		upWake: make(chan struct{}, 1),
 		window: initialWindow,
 	}
 
@@ -1000,7 +1134,7 @@ func (t *tunnel) enqueue(id uint32, payload []byte) {
 	if overflow {
 		ram, disk := s.queuedBytes()
 		t.app.overflowCloses.Add(1)
-		log.Printf(
+		t.app.event(
 			"stream %d closed: RAM and disk queues are full (stream holds %d MB RAM, %d MB disk; disk used %d MB of %d MB)",
 			id, ram>>20, disk>>20,
 			t.app.spillUsed()>>20, t.app.cfg.spillMax>>20,
@@ -1269,6 +1403,125 @@ func (t *tunnel) userWriter(s *stream) {
 	}
 }
 
+// sampleAck measures how fast the Worker takes our upload data (from its
+// credit frames) and derives the per-stream upload window: about 0.3 s of what
+// the tunnel carries, shared by the streams that are uploading.
+func (t *tunnel) sampleAck(now time.Time) {
+	if t.ackAt.IsZero() {
+		t.ackAt, t.ackPrev = now, t.ackBytes.Load()
+		t.upLimit.Store(upMinWindow)
+		return
+	}
+
+	dt := now.Sub(t.ackAt)
+	if dt < 200*time.Millisecond {
+		return
+	}
+
+	cur := t.ackBytes.Load()
+	t.ackRate = 0.7*t.ackRate + 0.3*float64(cur-t.ackPrev)/dt.Seconds()
+	t.ackAt, t.ackPrev = now, cur
+
+	bulk := 0
+	cutoff := now.Add(-time.Second).UnixNano()
+
+	t.mu.Lock()
+	for _, s := range t.streams {
+		if s.upSent.Load() > 256*1024 && s.upAt.Load() > cutoff {
+			bulk++
+		}
+	}
+	t.mu.Unlock()
+
+	if bulk < 1 {
+		bulk = 1
+	}
+
+	limit := int64(t.ackRate*0.3) / int64(bulk)
+
+	if limit < upMinWindow {
+		limit = upMinWindow
+	}
+
+	if limit > upMaxWindow {
+		limit = upMaxWindow
+	}
+
+	t.upLimit.Store(limit)
+}
+
+// monitor pings the Worker, measures the tunnel and closes it when it has been
+// silent for too long.
+func (t *tunnel) monitor() {
+	ticker := time.NewTicker(monitorEvery)
+	defer ticker.Stop()
+
+	var lastPing time.Time
+
+	for {
+		select {
+		case <-t.done:
+			return
+
+		case now := <-ticker.C:
+			t.sampleAck(now)
+
+			if now.Sub(lastPing) >= t.app.cfg.appPingEvery {
+				lastPing = now
+				// Keep the OLDEST unanswered ping, so a tunnel that never
+				// answers is noticed (a newer ping would hide it).
+				t.pingSent.CompareAndSwap(0, now.UnixNano())
+
+				if err := t.write(framePing, 0, nil); err != nil {
+					return
+				}
+			}
+
+			idle := now.Sub(time.Unix(0, t.lastRx.Load()))
+			if idle > t.app.cfg.deadAfter {
+				t.app.deadTunnels.Add(1)
+				t.app.event(
+					"Tunnel %d: nothing received for %s, closing it",
+					t.slot, idle.Round(time.Second),
+				)
+				t.shutdown()
+				return
+			}
+		}
+	}
+}
+
+// waitUpload blocks while this stream already has as much upload data in
+// flight as the tunnel should carry for it. Not reading from the phone in the
+// meantime slows it down with ordinary TCP backpressure.
+func (s *stream) waitUpload(t *tunnel) bool {
+	if !t.upFlow || s.upInflight.Load() < t.upLimit.Load() {
+		return true
+	}
+
+	timer := time.NewTimer(t.app.cfg.upStallTimeout)
+	defer timer.Stop()
+
+	for s.upInflight.Load() >= t.upLimit.Load() {
+		select {
+		case <-s.upWake:
+		case <-s.done:
+			return false
+		case <-t.done:
+			return false
+		case <-timer.C:
+			t.app.upStalls.Add(1)
+			t.app.event(
+				"stream %d on tunnel %d: no upload credit for %s, closing it",
+				s.id, t.slot, t.app.cfg.upStallTimeout,
+			)
+			return false
+		}
+	}
+
+	return true
+}
+
 func (t *tunnel) pinger() {
 	ticker := time.NewTicker(tunnelPingEvery)
 	defer ticker.Stop()
@@ -1303,8 +1556,11 @@ func (t *tunnel) run() error {
 		return t.ws.SetReadDeadline(time.Now().Add(tunnelReadTimeout))
 	})
 
+	t.lastRx.Store(time.Now().UnixNano())
+
 	go t.pinger()
 	go t.creditLoop()
+	go t.monitor()
 
 	lastRefresh := time.Now()
 
@@ -1332,6 +1588,7 @@ func (t *tunnel) run() error {
 
 		t.framesIn.Add(1)
 		t.rxBytes.Add(int64(len(data)))
+		t.lastRx.Store(time.Now().UnixNano())
 
 		switch kind {
 		case frameData:
@@ -1368,7 +1625,34 @@ func (t *tunnel) run() error {
 			}
 
 		case framePong:
-			// Nothing to do.
+			if sent := t.pingSent.Swap(0); sent != 0 {
+				rtt := time.Now().UnixNano() - sent
+				if old := t.rttNs.Load(); old == 0 {
+					t.rttNs.Store(rtt)
+				} else {
+					t.rttNs.Store((old*7 + rtt) / 8)
+				}
+			}
+
+		case frameWindow:
+			// Upload credit: the Worker has taken n bytes of this stream.
+			t.mu.Lock()
+			s := t.streams[id]
+			t.mu.Unlock()
+
+			if s != nil {
+				n := int64(binary.BigEndian.Uint32(payload))
+				t.ackBytes.Add(n)
+
+				if s.upInflight.Add(-n) < 0 {
+					s.upInflight.Store(0)
+				}
+
+				select {
+				case s.upWake <- struct{}{}:
+				default:
+				}
+			}
 
 		default:
 			return errors.New("unexpected frame type")
@@ -1433,7 +1717,7 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	version := r.Header.Get("X-Tunnel-Version")
-	if version != "2" && version != "3" && version != "4" {
+	if version != "2" && version != "3" && version != "4" && version != "5" {
 		http.Error(
 			w,
 			"deploy the matching Worker and Go relay together",
@@ -1464,11 +1748,14 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		ws:      ws,
 		slot:    slot,
 		flow:    version != "2",
+		upFlow:  version == "5",
 		since:   time.Now(),
 		done:    make(chan struct{}),
 		streams: make(map[uint32]*stream),
 		cwake:   make(chan struct{}, 1),
 	}
+
+	t.upLimit.Store(upMinWindow)
 
 	a.mu.Lock()
 	old := a.tunnels[slot]
@@ -1476,16 +1763,16 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 
 	if old != nil {
-		log.Printf("Tunnel %d: replacing previous connection", slot)
+		a.event("Tunnel %d: replacing previous connection", slot)
 		old.shutdown()
 	}
 
 	a.tunnelsAccepted.Add(1)
-	log.Printf("Tunnel %d connected (v%s) from %s", slot, version, clientAddr(r))
+	a.event("Tunnel %d connected (v%s) from %s", slot, version, clientAddr(r))
 
 	err = t.run()
 
-	log.Printf(
+	a.event(
 		"Tunnel %d disconnected after %s: %v",
 		slot,
 		time.Since(t.since).Round(time.Second),
@@ -1542,6 +1829,7 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 		case <-s.ready:
 		default:
 			a.readyTimeouts.Add(1)
+			t.readyTimeouts.Add(1)
 			s.stop()
 		}
 	})
@@ -1606,6 +1894,16 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 				n = maxUploadChunk
 			}
 
+			// Do not push more upload data into the tunnel than it should
+			// carry for this stream (credit comes back from the Worker).
+			if !s.waitUpload(t) {
+				return
+			}
+
+			s.upInflight.Add(int64(n))
+			s.upSent.Add(int64(n))
+			s.upAt.Store(time.Now().UnixNano())
+
 			if err := t.write(frameData, s.id, data[:n]); err != nil {
 				return
 			}
@@ -1644,13 +1942,19 @@ func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 
 		perTunnel = append(perTunnel, map[string]any{
-			"slot":          i,
-			"ageSeconds":    int(time.Since(t.since).Seconds()),
-			"streams":       t.load(),
-			"flowControl":   t.flow,
-			"framesIn":      t.framesIn.Load(),
-			"framesOut":     t.framesOut.Load(),
-			"unknownCloses": t.unknownCloses.Load(),
+			"slot":              i,
+			"ageSeconds":        int(time.Since(t.since).Seconds()),
+			"streams":           t.load(),
+			"flowControl":       t.flow,
+			"uploadFlowControl": t.upFlow,
+			"rttMs":             float64(t.rttNs.Load()) / 1e6,
+			"silentForMs":       time.Since(time.Unix(0, t.lastRx.Load())).Milliseconds(),
+			"suspect":           t.suspect(time.Now()),
+			"uploadWindowKB":    t.upLimit.Load() >> 10,
+			"readyTimeouts":     t.readyTimeouts.Load(),
+			"framesIn":          t.framesIn.Load(),
+			"framesOut":         t.framesOut.Load(),
+			"unknownCloses":     t.unknownCloses.Load(),
 		})
 	}
 	a.mu.RUnlock()
@@ -1667,7 +1971,7 @@ func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result := map[string]any{
-		"version":             "2r5",
+		"version":             "2r6",
 		"tunnel":              map[bool]string{true: "connected", false: "disconnected"}[tunnels > 0],
 		"tunnelsConnected":    tunnels,
 		"tunnels":             perTunnel,
@@ -1687,6 +1991,10 @@ func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"userTimeouts":        a.userTimeouts.Load(),
 		"drainedCloses":       a.drainedCloses.Load(),
 		"windowFramesOut":     a.windowFramesOut.Load(),
+		"uploadStalls":        a.upStalls.Load(),
+		"deadTunnelsClosed":   a.deadTunnels.Load(),
+		"workerKicks":         a.kicks.Load(),
+		"recentEvents":        a.events.snapshot(),
 		"readyTime":           a.readyHist.snapshot(),
 	}
 
@@ -1715,6 +2023,60 @@ func (a *application) handler() http.Handler {
 	})
 
 	return mux
+}
+
+// runKicker wakes the Worker when no tunnel is connected: it calls the
+// Worker's /start (which reconnects every tunnel at once) instead of waiting
+// for the Worker's own reconnect timer or its cron. Repeats with backoff.
+func (a *application) runKicker(url string) {
+	client := &http.Client{Timeout: 10 * time.Second}
+
+	var zeroSince, lastKick time.Time
+	backoff := 5 * time.Second
+
+	for range time.Tick(time.Second) {
+		if tunnels, _, _ := a.summary(); tunnels > 0 {
+			zeroSince = time.Time{}
+			backoff = 5 * time.Second
+			continue
+		}
+
+		now := time.Now()
+
+		if zeroSince.IsZero() {
+			zeroSince = now
+			continue
+		}
+
+		// Give the Worker's own reconnect a moment first.
+		if now.Sub(zeroSince) < 3*time.Second || now.Sub(lastKick) < backoff {
+			continue
+		}
+
+		lastKick = now
+		a.kicks.Add(1)
+
+		req, err := http.NewRequest(http.MethodPost, url, nil)
+		if err != nil {
+			a.event("WORKER_START_URL is not valid: %v", err)
+			return
+		}
+
+		req.Header.Set("Authorization", "Bearer "+a.secret)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			a.event("No tunnel: waking the Worker failed: %v", err)
+		} else {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			a.event("No tunnel: woke the Worker (/start answered HTTP %d)", resp.StatusCode)
+		}
+
+		if backoff < time.Minute {
+			backoff *= 2
+		}
+	}
 }
 
 // logStats prints a one-line summary every minute, so the console shows what
@@ -1796,6 +2158,8 @@ func loadConfig() {
 		total = mb << 20
 	}
 
+	cfg.workerStartURL = strings.TrimSpace(os.Getenv("WORKER_START_URL"))
+
 	cfg.totalRAM = total
 	cfg.spillMax = envInt("SPILL_MAX_MB", 4096) << 20
 
@@ -1841,6 +2205,10 @@ func main() {
 
 	go app.logStats()
 
+	if app.cfg.workerStartURL != "" {
+		go app.runKicker(app.cfg.workerStartURL)
+	}
+
 	// Remove the disk queue on a clean stop.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -1866,7 +2234,7 @@ func main() {
 	}
 
 	log.Printf(
-		"relay r5 on %s; public path %s; tunnel path %s; max streams %d; queue RAM %d MB (%d MB per stream), disk queue %s",
+		"relay r6 on %s; public path %s; tunnel path %s; max streams %d; queue RAM %d MB (%d MB per stream), disk queue %s",
 		server.Addr,
 		publicWSPath,
 		tunnelPath,
