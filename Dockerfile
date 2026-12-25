@@ -3,7 +3,7 @@ FROM golang:1.22-alpine AS builder
 WORKDIR /build
 
 COPY go.mod ./
-COPY main.go ./
+COPY *.go ./
 RUN go mod tidy
 
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
