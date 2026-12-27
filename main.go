@@ -25,6 +25,26 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// Revision 8 - XHTTP (packet-up) public endpoint + speed fixes:
+//
+//  - The public side now also speaks XHTTP packet-up (see xhttp.go): a long
+//    download GET plus sequenced upload POSTs, paired by session id and
+//    resequenced here exactly like Xray's own hub does. It lives on its own
+//    path (PUBLIC_XHTTP_PATH, default .../current-location-xhttp) so the WS
+//    and XHTTP links can coexist and be moved independently. The tunnel
+//    protocol is v6: OPEN now carries one byte (1 = WS origin, 2 = XHTTP
+//    origin) and the Worker dials the matching origin leg.
+//  - Download batching FIXED: queued tunnel messages are coalesced into one
+//    WebSocket write of up to MAX_BATCH_KB (default 256 KB) instead of one
+//    tiny frame (and one syscall / TLS record) per origin chunk. It only
+//    merges what is already queued, so it adds no delay to live traffic.
+//  - Upload chunks 32 KB -> 64 KB, spill reads 32 KB -> 256 KB, WebSocket
+//    buffers 32/64 KB -> 64 KB (user) and 256 KB (tunnel).
+//  - Credit tail flush: the download credit loop now also runs on a 100 ms
+//    tick, so a final fragment smaller than the 64 KB credit threshold can
+//    no longer sit ungranted while the Worker holds the last bytes.
+//  - TCP_NODELAY set explicitly on tunnel and phone sockets (tuning_linux.go).
+//
 // Revision 7 - your Instagram benchmark (comment GIFs/images that load slowly):
 //
 //  - FIXED: the credit window was 0.3 s of tunnel throughput. On a path with
@@ -96,8 +116,17 @@ import (
 
 const (
 	tunnelSecret = "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49"
-	publicWSPath = "/v1/orders/8472915360/current-location"
-	tunnelPath   = "/__current/location"
+
+	tunnelPath = "/__current/location"
+
+	// Public paths. Both are overridable by environment (PUBLIC_WS_PATH / PUBLIC_XHTTP_PATH).
+
+	// Transport kinds carried in the OPEN frame (protocol v6).
+	transportWS    byte = 1
+	transportXHTTP byte = 2
+
+	defaultPublicWSPath    = "/v1/orders/8472915360/current-location"
+	defaultPublicXHTTPPath = "/v1/orders/8472915368/current-location"
 
 	frameOpen   byte = 1
 	frameData   byte = 2
@@ -131,14 +160,15 @@ const (
 
 	// Uploads larger than this are split so one heavy stream cannot hold the
 	// shared tunnel write lock for long.
-	maxUploadChunk = 32 * 1024
+	maxUploadChunk = 64 * 1024
 
 	// Messages read back from the disk queue are at most this large.
-	spillReadSize = 32 * 1024
+	spillReadSize = 256 * 1024
 
-	// Merging queued in-memory download messages into one WebSocket message.
-	// 0 = off: every origin message is forwarded as its own message.
-	maxBatchBytes = 0
+	// Queued in-memory download messages are merged into one WebSocket
+	// message up to this many bytes (cfg.batchBytes, MAX_BATCH_KB). Only data
+	// that is already queued is merged, so live traffic is not delayed.
+	defaultBatchBytes = 256 * 1024
 
 	readyTimeout   = 9 * time.Second
 	tunnelWaitTime = 3 * time.Second
@@ -203,9 +233,18 @@ type config struct {
 
 	// Optional: Worker /start URL, called when no tunnel is connected.
 	workerStartURL string
+
+	// Public (phone-facing) paths, from PUBLIC_WS_PATH / PUBLIC_XHTTP_PATH.
+	publicWSPath    string
+	publicXHTTPPath string // "" = XHTTP endpoint disabled
+
+	batchBytes int64 // download coalescing limit (MAX_BATCH_KB)
 }
 
 var cfg = config{
+	batchBytes:         defaultBatchBytes,
+	publicWSPath:       defaultPublicWSPath,
+	publicXHTTPPath:    defaultPublicXHTTPPath,
 	totalRAM:           128 << 20,
 	streamRAM:          16 << 20,
 	spillSeg:           32 << 20,
@@ -221,15 +260,15 @@ var cfg = config{
 var errClosed = errors.New("tunnel or stream closed")
 
 var tunnelUpgrader = websocket.Upgrader{
-	ReadBufferSize:   64 * 1024,
-	WriteBufferSize:  64 * 1024,
+	ReadBufferSize:   256 * 1024,
+	WriteBufferSize:  256 * 1024,
 	HandshakeTimeout: 10 * time.Second,
 	CheckOrigin:      func(_ *http.Request) bool { return true },
 }
 
 var userUpgrader = websocket.Upgrader{
-	ReadBufferSize:   32 * 1024,
-	WriteBufferSize:  32 * 1024,
+	ReadBufferSize:   64 * 1024,
+	WriteBufferSize:  64 * 1024,
 	HandshakeTimeout: 10 * time.Second,
 	CheckOrigin:      func(_ *http.Request) bool { return true },
 }
@@ -259,6 +298,10 @@ func decodeFrame(data []byte) (byte, uint32, []byte, bool) {
 
 	switch kind {
 	case frameData:
+	case frameOpen:
+		if len(data) > 10 { // v6: optional 1-byte transport kind
+			return 0, 0, nil, false
+		}
 	case frameFlags:
 		if len(data) != 10 {
 			return 0, 0, nil, false
@@ -506,13 +549,14 @@ func (q *spillQueue) closeAll(releasePending bool) {
 // ------------------------------------------------------------------- stream
 
 type stream struct {
-	id     uint32
-	app    *application
-	ws     *websocket.Conn
-	opened time.Time
-	ready  chan struct{}
-	done   chan struct{}
-	notify chan struct{} // capacity 1: "queue has data / state changed"
+	id        uint32
+	app       *application
+	ws        *websocket.Conn // nil for XHTTP streams (no user WebSocket)
+	transport byte            // transportWS or transportXHTTP
+	opened    time.Time
+	ready     chan struct{}
+	done      chan struct{}
+	notify    chan struct{} // capacity 1: "queue has data / state changed"
 
 	// Download queue. Guarded by qmu.
 	qmu      sync.Mutex
@@ -551,9 +595,15 @@ func (s *stream) wake() {
 // stop closes the user's socket immediately (after a polite close frame).
 func (s *stream) stop() {
 	s.stopOnce.Do(func() {
-		s.app.sampleUserSocket(s.ws.UnderlyingConn())
+		if s.ws != nil {
+			s.app.sampleUserSocket(s.ws.UnderlyingConn())
+		}
 
 		close(s.done)
+
+		if s.ws == nil {
+			return // XHTTP stream: the HTTP handlers own the user side
+		}
 
 		// Done in a goroutine so a stuck peer can never block the caller.
 		go func() {
@@ -627,7 +677,7 @@ func (s *stream) take(a *application, buf [][]byte) (batch [][]byte, closing, al
 		n, size := 0, int64(0)
 		for n < len(s.mem) {
 			l := int64(len(s.mem[n]))
-			if n > 0 && size+l > maxBatchBytes {
+			if n > 0 && size+l > a.cfg.batchBytes {
 				break
 			}
 			size += l
@@ -718,12 +768,13 @@ func (s *stream) queuedBytes() (ram, disk int64) {
 // ------------------------------------------------------------------- tunnel
 
 type tunnel struct {
-	app    *application
-	ws     *websocket.Conn
-	slot   int
-	flow   bool // Worker speaks handshake v3+ (download credits)
-	upFlow bool // Worker speaks handshake v5 (upload credits)
-	since  time.Time
+	app     *application
+	ws      *websocket.Conn
+	slot    int
+	version string
+	flow    bool // Worker speaks handshake v3+ (download credits)
+	upFlow  bool // Worker speaks handshake v5 (upload credits)
+	since   time.Time
 
 	// Health, measured by monitor().
 	lastRx   atomic.Int64 // unix nanos of the last frame from the Worker
@@ -934,6 +985,13 @@ type application struct {
 	events eventLog
 
 	readyHist hist // OPEN -> READY, as seen by Go (includes the Worker's dial)
+
+	// XHTTP (packet-up) public endpoint state (see xhttp.go).
+	xhttpMu        sync.Mutex
+	xhttpSessions  map[string]*xhttpSession
+	xhttpOpened    atomic.Uint64
+	xhttpPosts     atomic.Uint64
+	xhttpPostBytes atomic.Int64
 }
 
 func newApplication(secret string) *application {
@@ -1016,7 +1074,7 @@ func (a *application) totalStreams() int {
 
 // newStream picks a tunnel and registers a stream on it, enforcing the global
 // stream cap. busy is true when the cap is reached.
-func (a *application) newStream(ws *websocket.Conn) (t *tunnel, s *stream, busy bool) {
+func (a *application) newStream(ws *websocket.Conn, transport byte) (t *tunnel, s *stream, busy bool) {
 	a.addMu.Lock()
 	defer a.addMu.Unlock()
 
@@ -1030,7 +1088,7 @@ func (a *application) newStream(ws *websocket.Conn) (t *tunnel, s *stream, busy 
 			return t, nil, true
 		}
 
-		if s = t.addStream(ws, a.allocID()); s != nil {
+		if s = t.addStream(ws, a.allocID(), transport); s != nil {
 			return t, s, false
 		}
 	}
@@ -1233,7 +1291,19 @@ func (t *tunnel) writeLocked(kind byte, id uint32, payload []byte) error {
 	return err
 }
 
-func (t *tunnel) addStream(ws *websocket.Conn, id uint32) *stream {
+// openPayload is the OPEN frame payload for a new stream: the transport kind
+// byte, but only for v6 Workers. Older Workers reject a non-empty OPEN, and
+// they would dial the WS origin anyway, so sending the byte only to v6
+// keeps a Go-first rollout working for existing WS clients.
+func (t *tunnel) openPayload(kind byte) []byte {
+	if t.version != "6" {
+		return nil
+	}
+
+	return []byte{kind}
+}
+
+func (t *tunnel) addStream(ws *websocket.Conn, id uint32, transport byte) *stream {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -1248,15 +1318,16 @@ func (t *tunnel) addStream(ws *websocket.Conn, id uint32) *stream {
 	}
 
 	s := &stream{
-		id:     id,
-		app:    t.app,
-		ws:     ws,
-		opened: time.Now(),
-		ready:  make(chan struct{}),
-		done:   make(chan struct{}),
-		notify: make(chan struct{}, 1),
-		upWake: make(chan struct{}, 1),
-		window: initialWindow,
+		id:        id,
+		app:       t.app,
+		ws:        ws,
+		transport: transport,
+		opened:    time.Now(),
+		ready:     make(chan struct{}),
+		done:      make(chan struct{}),
+		notify:    make(chan struct{}, 1),
+		upWake:    make(chan struct{}, 1),
+		window:    initialWindow,
 	}
 
 	t.streams[id] = s
@@ -1542,11 +1613,28 @@ func (t *tunnel) releaseDeferred(now time.Time) {
 }
 
 func (t *tunnel) creditLoop() {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+
 	for {
 		select {
 		case <-t.done:
 			return
 		case <-t.cwake:
+		case <-tick.C:
+			// Tail flush: a stream whose pending credit never reaches
+			// creditThreshold (download paused with a small fragment left)
+			// must still be granted, or the Worker sits on the last bytes
+			// forever while its credit is zero.
+			t.mu.Lock()
+			for _, s := range t.streams {
+				if s.creditPending.Load() > 0 && !s.remoteClosed.Load() {
+					t.cmu.Lock()
+					t.cready = append(t.cready, s)
+					t.cmu.Unlock()
+				}
+			}
+			t.mu.Unlock()
 		}
 
 		t.cmu.Lock()
@@ -2188,7 +2276,7 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	version := r.Header.Get("X-Tunnel-Version")
-	if version != "2" && version != "3" && version != "4" && version != "5" {
+	if version != "2" && version != "3" && version != "4" && version != "5" && version != "6" {
 		http.Error(
 			w,
 			"deploy the matching Worker and Go relay together",
@@ -2224,8 +2312,9 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		app:     a,
 		ws:      ws,
 		slot:    slot,
+		version: version,
 		flow:    version != "2",
-		upFlow:  version == "5",
+		upFlow:  version == "5" || version == "6",
 		wl:      newPrioLock(),
 		since:   time.Now(),
 		done:    make(chan struct{}),
@@ -2286,7 +2375,7 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 		return ws.SetReadDeadline(time.Now().Add(userReadTimeout))
 	})
 
-	t, s, busy := a.newStream(ws)
+	t, s, busy := a.newStream(ws, transportWS)
 	if s == nil {
 		if busy {
 			a.busyRejects.Add(1)
@@ -2319,7 +2408,7 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 	})
 	defer readyTimer.Stop()
 
-	if err := t.write(frameOpen, s.id, nil); err != nil {
+	if err := t.write(frameOpen, s.id, t.openPayload(transportWS)); err != nil {
 		return
 	}
 
@@ -2483,7 +2572,13 @@ func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result := map[string]any{
-		"version":             "2r7",
+		"version":             "2r8",
+		"publicWSPath":        a.cfg.publicWSPath,
+		"publicXHTTPPath":     a.cfg.publicXHTTPPath,
+		"xhttpSessions":       a.xhttpSessionCount(),
+		"xhttpStreamsOpened":  a.xhttpOpened.Load(),
+		"xhttpUploadPosts":    a.xhttpPosts.Load(),
+		"xhttpUploadBytes":    a.xhttpPostBytes.Load(),
 		"tunnel":              map[bool]string{true: "connected", false: "disconnected"}[tunnels > 0],
 		"tunnelsConnected":    tunnels,
 		"tunnels":             perTunnel,
@@ -2536,7 +2631,24 @@ func (a *application) handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc(tunnelPath, a.handleTunnelPath)
-	mux.HandleFunc(publicWSPath, a.handlePublic)
+
+	wsPath, xhttpPath := a.cfg.publicWSPath, a.cfg.publicXHTTPPath
+
+	switch {
+	case xhttpPath != "" && xhttpPath == wsPath:
+		// Same base path for both transports: dispatch by request shape
+		// (a WebSocket upgrade on the exact path is WS, everything else
+		// under it is XHTTP packet-up). Works, but separate paths are
+		// cleaner and let the two be moved independently.
+		mux.HandleFunc(wsPath, a.handlePublicOrXHTTP)
+		mux.HandleFunc(wsPath+"/", a.handleXHTTP)
+	case xhttpPath != "":
+		mux.HandleFunc(wsPath, a.handlePublic)
+		mux.HandleFunc(xhttpPath, a.handleXHTTP)
+		mux.HandleFunc(xhttpPath+"/", a.handleXHTTP)
+	default:
+		mux.HandleFunc(wsPath, a.handlePublic)
+	}
 	mux.HandleFunc("/__tunnel/health", a.authorized(a.handleHealth, true))
 	mux.HandleFunc("/health", a.authorized(a.handleHealth, true))
 
@@ -2687,6 +2799,24 @@ func loadConfig() {
 	cfg.workerStartURL = strings.TrimSpace(os.Getenv("WORKER_START_URL"))
 	cfg.interactiveHold = time.Duration(envInt("INTERACTIVE_HOLD_MS", 0)) * time.Millisecond
 
+	// Public paths (see xhttp.go). PUBLIC_XHTTP_PATH="" (set but empty)
+	// disables the XHTTP endpoint entirely.
+	if v, ok := os.LookupEnv("PUBLIC_WS_PATH"); ok {
+		if v = normalizePublicPath(v); v != "" {
+			cfg.publicWSPath = v
+		} else {
+			log.Printf("ignoring bad PUBLIC_WS_PATH=%q", os.Getenv("PUBLIC_WS_PATH"))
+		}
+	}
+
+	if v, ok := os.LookupEnv("PUBLIC_XHTTP_PATH"); ok {
+		cfg.publicXHTTPPath = normalizePublicPath(v) // may be "" = disabled
+	}
+
+	if kb := envInt("MAX_BATCH_KB", 0); kb > 0 {
+		cfg.batchBytes = kb << 10
+	}
+
 	cfg.totalRAM = total
 	cfg.spillMax = envInt("SPILL_MAX_MB", 4096) << 20
 
@@ -2762,9 +2892,10 @@ func main() {
 	}
 
 	log.Printf(
-		"relay r7 on %s; public path %s; tunnel path %s; max streams %d; queue RAM %d MB (%d MB per stream), disk queue %s",
+		"relay r8 on %s; public WS path %s; public XHTTP path %q; tunnel path %s; max streams %d; queue RAM %d MB (%d MB per stream), disk queue %s",
 		server.Addr,
-		publicWSPath,
+		cfg.publicWSPath,
+		cfg.publicXHTTPPath,
 		tunnelPath,
 		maxStreams,
 		cfg.totalRAM>>20,
