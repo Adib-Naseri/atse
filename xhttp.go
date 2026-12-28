@@ -234,6 +234,7 @@ func (a *application) startXHTTPSession(ctx context.Context, sess *xhttpSession)
 	}
 
 	sess.tunnel, sess.stream = t, st
+	st.netConn = connFromContext(ctx)
 	a.xhttpOpened.Add(1)
 
 	if err := t.write(frameOpen, st.id, t.openPayload(transportXHTTP)); err != nil {
