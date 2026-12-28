@@ -30,7 +30,7 @@ import (
 //  - The public side now also speaks XHTTP packet-up (see xhttp.go): a long
 //    download GET plus sequenced upload POSTs, paired by session id and
 //    resequenced here exactly like Xray's own hub does. It lives on its own
-//    path (PUBLIC_XHTTP_PATH, default .../current-location-xhttp) so the WS
+//    path (PUBLIC_XHTTP_PATH, default .../8472915368/current-location) so the WS
 //    and XHTTP links can coexist and be moved independently. The tunnel
 //    protocol is v6: OPEN now carries one byte (1 = WS origin, 2 = XHTTP
 //    origin) and the Worker dials the matching origin leg.
@@ -147,9 +147,13 @@ const (
 
 	// Flow control. The Worker starts every stream with initialWindow bytes of
 	// credit; sustained downloads are granted extra credit up to maxWindow.
-	initialWindow   = 512 * 1024
-	maxWindow       = 8 * 1024 * 1024
-	creditThreshold = 64 * 1024
+	initialWindow = 512 * 1024
+	maxWindow     = 8 * 1024 * 1024
+	// Bytes of pending credit before a WINDOW frame is sent (non-bp
+	// streams). 16 KB keeps grant quantization at ~13 ms even on a
+	// 10 Mbps trickle; bp streams (XHTTP, raw-socket WS) bypass this
+	// entirely and are credited immediately on delivery (see addCredit).
+	creditThreshold = 16 * 1024
 
 	// A stream that received more than bulkBytes in the last 2 seconds counts
 	// as a bulk download when choosing a tunnel for a new stream.
@@ -546,12 +550,23 @@ func (q *spillQueue) closeAll(releasePending bool) {
 	q.pending = 0
 }
 
+// connCtxKey carries the accepted net.Conn through request contexts so
+// XHTTP streams (which have no user WebSocket) can still be socket-tuned
+// and sampled like WS ones.
+type connCtxKey struct{}
+
+func connFromContext(ctx context.Context) net.Conn {
+	c, _ := ctx.Value(connCtxKey{}).(net.Conn)
+	return c
+}
+
 // ------------------------------------------------------------------- stream
 
 type stream struct {
 	id        uint32
 	app       *application
 	ws        *websocket.Conn // nil for XHTTP streams (no user WebSocket)
+	netConn   net.Conn        // XHTTP only: underlying HTTP connection (sampling)
 	transport byte            // transportWS or transportXHTTP
 	opened    time.Time
 	ready     chan struct{}
@@ -569,6 +584,7 @@ type stream struct {
 
 	window        int64        // credit window (creditLoop only)
 	creditPending atomic.Int64 // delivered/received bytes not yet credited
+	creditQueued  atomic.Bool  // stream is already in the creditLoop ready list
 	bp            atomic.Bool  // Worker honours credit with real backpressure
 	remoteClosed  atomic.Bool
 
@@ -597,6 +613,8 @@ func (s *stream) stop() {
 	s.stopOnce.Do(func() {
 		if s.ws != nil {
 			s.app.sampleUserSocket(s.ws.UnderlyingConn())
+		} else if s.netConn != nil {
+			s.app.sampleUserSocket(s.netConn)
 		}
 
 		close(s.done)
@@ -1438,6 +1456,26 @@ func (t *tunnel) addCredit(s *stream, n int) {
 
 	after := s.creditPending.Add(int64(n))
 
+	// Backpressure streams (XHTTP packet-up and raw-socket WS origins):
+	// credit is returned the moment bytes are delivered to the user, so
+	// grant it immediately. Waiting for a threshold/tick here quantized
+	// the credit cycle by up to 100 ms and showed up directly as jitter
+	// (~60 ms) on XHTTP downloads. One small WINDOW frame per delivered
+	// batch is the price; batches are already coalesced by the writer.
+	if s.bp.Load() {
+		if s.creditQueued.CompareAndSwap(false, true) {
+			t.cmu.Lock()
+			t.cready = append(t.cready, s)
+			t.cmu.Unlock()
+
+			select {
+			case t.cwake <- struct{}{}:
+			default:
+			}
+		}
+		return
+	}
+
 	if after-int64(n) < creditThreshold && after >= creditThreshold {
 		t.cmu.Lock()
 		t.cready = append(t.cready, s)
@@ -1613,7 +1651,7 @@ func (t *tunnel) releaseDeferred(now time.Time) {
 }
 
 func (t *tunnel) creditLoop() {
-	tick := time.NewTicker(100 * time.Millisecond)
+	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 
 	for {
@@ -1628,7 +1666,8 @@ func (t *tunnel) creditLoop() {
 			// forever while its credit is zero.
 			t.mu.Lock()
 			for _, s := range t.streams {
-				if s.creditPending.Load() > 0 && !s.remoteClosed.Load() {
+				if s.creditPending.Load() > 0 && !s.remoteClosed.Load() &&
+					s.creditQueued.CompareAndSwap(false, true) {
 					t.cmu.Lock()
 					t.cready = append(t.cready, s)
 					t.cmu.Unlock()
@@ -1648,6 +1687,8 @@ func (t *tunnel) creditLoop() {
 		young := t.hasYoung(now)
 
 		for _, s := range ready {
+			s.creditQueued.Store(false)
+
 			if s.remoteClosed.Load() {
 				continue
 			}
@@ -2883,7 +2924,19 @@ func main() {
 		Handler:           app.handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       65 * time.Second,
-		MaxHeaderBytes:    16 * 1024,
+		// XHTTP clients carry up to a few KB of padding in Referer/query
+		// headers; 64 KB leaves generous headroom over the 16 KB default
+		// while staying bounded.
+		MaxHeaderBytes: 64 * 1024,
+		// Tune every accepted connection once (BBR/NODELAY/lowat) and keep
+		// the raw conn reachable from handlers, so XHTTP streams get the
+		// same socket treatment and TCP sampling as WS streams. Tunnel
+		// and WS-upgrade handlers re-tune with their own parameters after
+		// this; the setsockopt calls are idempotent.
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			tuneTCP(c, 256*1024, false)
+			return context.WithValue(ctx, connCtxKey{}, c)
+		},
 	}
 
 	diskInfo := "off"
