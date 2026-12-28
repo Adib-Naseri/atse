@@ -14,7 +14,9 @@ import (
 // option the connection simply keeps its defaults.
 
 const (
+	optTCPNoDelay       = 1  // TCP_NODELAY
 	optTCPInfo          = 11 // TCP_INFO
+	optTCPQuickack      = 12 // TCP_QUICKACK
 	optTCPCongestion    = 13 // TCP_CONGESTION
 	optTCPThinLinear    = 16 // TCP_THIN_LINEAR_TIMEOUTS
 	optTCPThinDupack    = 17 // TCP_THIN_DUPACK
@@ -46,6 +48,16 @@ func withFD(c net.Conn, fn func(fd int)) bool {
 // thin interactive tunnels, linear retransmit timeouts.
 func tuneTCP(c net.Conn, notsentLowat int, thin bool) (bbr, lowat bool) {
 	withFD(c, func(fd int) {
+		// Explicit (Go usually defaults accepted sockets to NODELAY, but
+		// never rely on it): a delayed small frame behind Nagle costs a
+		// full delayed-ACK cycle on every request/response exchange.
+		_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, optTCPNoDelay, 1)
+
+		// Ask for immediate ACKs at connection start (the kernel decays
+		// this back to delayed ACK on its own): removes a delayed-ACK
+		// stall from the first request/response exchanges.
+		_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, optTCPQuickack, 1)
+
 		if err := syscall.SetsockoptString(fd, syscall.IPPROTO_TCP, optTCPCongestion, congestionPreferred); err == nil {
 			bbr = true
 		} else {
