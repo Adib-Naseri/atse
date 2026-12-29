@@ -25,6 +25,15 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// Revision 10 - throughput repair:
+//  - Tunnel scoring penalties for RTT/retransmits are tie-breakers again
+//    (max ~20 total, was up to 90): at r9 weights one "best" tunnel could
+//    absorb dozens of streams before its stream-count score caught up,
+//    piling everything onto a single socket.
+//  - Accepted connections get TCP_NOTSENT_LOWAT=32KB (was a copy-pasted
+//    256KB from tunnel tuning): keeps this host's queue shallow so small
+//    frames are not buried behind bulk unsent data.
+//
 // Revision 9 - adaptive tunnel (live signal-driven tuning):
 //  - Credit batching follows measured tunnel rate (10 ms of data, 4-64 KB)
 //    instead of a fixed threshold; upload chunk size follows measured
@@ -155,7 +164,7 @@ const (
 
 	// Flow control. The Worker starts every stream with initialWindow bytes of
 	// credit; sustained downloads are granted extra credit up to maxWindow.
-	initialWindow = 512 * 1024
+	initialWindow = 2 * 1024 * 1024
 	maxWindow     = 8 * 1024 * 1024
 	// Bytes of pending credit before a WINDOW frame is sent (non-bp
 	// streams). 16 KB keeps grant quantization at ~13 ms even on a
@@ -910,11 +919,15 @@ func (t *tunnel) score(now time.Time) int {
 	// tunnel whose propagation RTT or retransmit rate has degraded. This
 	// is what makes placement adaptive on lossy links (e.g. congested
 	// ISP paths): the penalty is relative, so equal tunnels tie.
+	// Tie-breakers only (max ~20 total): at r9 weights (up to 90) the
+	// least-penalized tunnel absorbed dozens of streams before its
+	// stream count could compete, piling a phone's whole session onto
+	// one socket.
 	if ms := t.rttMinNs.Load(); ms > 0 {
-		penalty := int(ms/int64(time.Millisecond)) / 25
+		penalty := int(ms/int64(time.Millisecond)) / 100
 
-		if penalty > 40 {
-			penalty = 40
+		if penalty > 8 {
+			penalty = 8
 		}
 
 		score += penalty
@@ -922,10 +935,10 @@ func (t *tunnel) score(now time.Time) int {
 
 	if r := t.retransRateMilli.Load(); r > 0 {
 		r /= 1000 // back to per-minute units
-		penalty := int(r)
+		penalty := int(r) / 10
 
-		if penalty > 50 {
-			penalty = 50
+		if penalty > 12 {
+			penalty = 12
 		}
 
 		score += penalty
@@ -2715,7 +2728,7 @@ func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result := map[string]any{
-		"version":             "2r8",
+		"version":             "2r10",
 		"publicWSPath":        a.cfg.publicWSPath,
 		"publicXHTTPPath":     a.cfg.publicXHTTPPath,
 		"xhttpSessions":       a.xhttpSessionCount(),
@@ -3036,7 +3049,7 @@ func main() {
 		// and WS-upgrade handlers re-tune with their own parameters after
 		// this; the setsockopt calls are idempotent.
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-			tuneTCP(c, 256*1024, false)
+			tuneTCP(c, 32*1024, false)
 			return context.WithValue(ctx, connCtxKey{}, c)
 		},
 	}
