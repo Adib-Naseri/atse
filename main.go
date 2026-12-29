@@ -25,6 +25,14 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// Revision 9 - adaptive tunnel (live signal-driven tuning):
+//  - Credit batching follows measured tunnel rate (10 ms of data, 4-64 KB)
+//    instead of a fixed threshold; upload chunk size follows measured
+//    retransmits/RTT (16 KB lossy -> 128 KB clean); tunnel scoring for new
+//    streams includes propagation RTT and retransmit rate, so streams steer
+//    away from a degrading path without manual intervention. See
+//    creditBatchFor / uploadChunkFor / tunnel.score.
+//
 // Revision 8 - XHTTP (packet-up) public endpoint + speed fixes:
 //
 //  - The public side now also speaks XHTTP packet-up (see xhttp.go): a long
@@ -812,6 +820,10 @@ type tunnel struct {
 	tcpPrevAt      time.Time
 	retransPerMin  float64
 
+	creditBatch      atomic.Int64 // adaptive grant batch (creditBatchFor)
+	upChunk          atomic.Int64 // adaptive upload chunk (uploadChunkFor)
+	retransRateMilli atomic.Int64 // retransPerMin x1000, mirror for lock-free scoring
+
 	// Upload credit accounting (monitor only, except the atomics).
 	ackBytes atomic.Int64 // upload credit returned by the Worker
 	ackRate  float64
@@ -892,6 +904,31 @@ func (t *tunnel) score(now time.Time) int {
 		if s.recvTotal.Load() > bulkBytes && s.recvAt.Load() > cutoff {
 			score += 8
 		}
+	}
+
+	// Path quality (live measurements): steer new streams away from a
+	// tunnel whose propagation RTT or retransmit rate has degraded. This
+	// is what makes placement adaptive on lossy links (e.g. congested
+	// ISP paths): the penalty is relative, so equal tunnels tie.
+	if ms := t.rttMinNs.Load(); ms > 0 {
+		penalty := int(ms/int64(time.Millisecond)) / 25
+
+		if penalty > 40 {
+			penalty = 40
+		}
+
+		score += penalty
+	}
+
+	if r := t.retransRateMilli.Load(); r > 0 {
+		r /= 1000 // back to per-minute units
+		penalty := int(r)
+
+		if penalty > 50 {
+			penalty = 50
+		}
+
+		score += penalty
 	}
 
 	return score
@@ -1476,7 +1513,12 @@ func (t *tunnel) addCredit(s *stream, n int) {
 		return
 	}
 
-	if after-int64(n) < creditThreshold && after >= creditThreshold {
+	batch := t.creditBatch.Load()
+	if batch <= 0 {
+		batch = creditThreshold
+	}
+
+	if after-int64(n) < batch && after >= batch {
 		t.cmu.Lock()
 		t.cready = append(t.cready, s)
 		t.cmu.Unlock()
@@ -1505,6 +1547,45 @@ func (t *tunnel) sampleRate(now time.Time) {
 
 	t.rate = 0.7*t.rate + 0.3*inst
 	t.rateAt, t.rateBytes = now, cur
+	t.creditBatch.Store(creditBatchFor(t.rate))
+}
+
+// creditBatchFor is the adaptive non-bp credit grant batch: about 10 ms of
+// what the tunnel currently carries, clamped to [4 KB, 64 KB]. On a slow or
+// lossy path grants stay frequent (low quantization jitter); on a fast clean
+// path they coalesce. bp streams bypass this (immediate credit).
+func creditBatchFor(rate float64) int64 {
+	if rate <= 0 {
+		return creditThreshold
+	}
+
+	v := int64(rate * 0.010)
+
+	if v < 4*1024 {
+		return 4 * 1024
+	}
+
+	if v > 64*1024 {
+		return 64 * 1024
+	}
+
+	return v
+}
+
+// uploadChunkFor is the adaptive per-frame upload chunk for a tunnel:
+// small chunks interleave better and requeue faster under loss; large
+// chunks amortize framing when the path is clean and fast.
+func uploadChunkFor(retransPerMin float64, rttMin time.Duration) int64 {
+	switch {
+	case retransPerMin >= 50:
+		return 16 * 1024
+	case retransPerMin >= 10:
+		return 32 * 1024
+	case retransPerMin <= 1 && rttMin > 0 && rttMin < 150*time.Millisecond:
+		return 128 * 1024
+	default:
+		return maxUploadChunk
+	}
 }
 
 // windowFor is how many bytes one stream may have in flight on a tunnel: what
@@ -1919,6 +2000,18 @@ func (t *tunnel) sampleTCP(now time.Time) {
 	t.tcpN++
 	t.tcpPrevRetrans = st.TotalRetrans
 	t.tcpPrevAt = now
+
+	t.retransRateMilli.Store(int64(t.retransPerMin * 1000))
+	t.upChunk.Store(uploadChunkFor(t.retransPerMin, time.Duration(t.rttMinNs.Load())))
+}
+
+// uploadChunk is the current adaptive upload chunk size for this tunnel.
+func (t *tunnel) uploadChunk() int64 {
+	if v := t.upChunk.Load(); v > 0 {
+		return v
+	}
+
+	return maxUploadChunk
 }
 
 // pathDoctor reconnects a tunnel whose propagation round trip is far worse than
@@ -2364,6 +2457,7 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	t.upLimit.Store(upMinWindow)
+	t.upChunk.Store(maxUploadChunk)
 
 	a.mu.Lock()
 	old := a.tunnels[slot]
@@ -2504,8 +2598,8 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 		// Split big uploads so other streams can interleave on the tunnel.
 		for len(data) > 0 {
 			n := len(data)
-			if n > maxUploadChunk {
-				n = maxUploadChunk
+			if chunk := t.uploadChunk(); int64(n) > chunk {
+				n = int(chunk)
 			}
 
 			// Do not push more upload data into the tunnel than it should
@@ -2593,10 +2687,18 @@ func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
 			"silentForMs":       time.Since(time.Unix(0, t.lastRx.Load())).Milliseconds(),
 			"suspect":           t.suspect(time.Now()),
 			"uploadWindowKB":    t.upLimit.Load() >> 10,
-			"readyTimeouts":     t.readyTimeouts.Load(),
-			"framesIn":          t.framesIn.Load(),
-			"framesOut":         t.framesOut.Load(),
-			"unknownCloses":     t.unknownCloses.Load(),
+			"adaptiveChunkKB":   t.uploadChunk() >> 10,
+			"creditBatchKB": (func() int64 {
+				if v := t.creditBatch.Load(); v > 0 {
+					return v
+				}
+				return creditThreshold
+			})() >> 10,
+			"retransPerMin": float64(t.retransRateMilli.Load()) / 1000,
+			"readyTimeouts": t.readyTimeouts.Load(),
+			"framesIn":      t.framesIn.Load(),
+			"framesOut":     t.framesOut.Load(),
+			"unknownCloses": t.unknownCloses.Load(),
 		})
 	}
 	a.mu.RUnlock()
