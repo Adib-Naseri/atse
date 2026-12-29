@@ -566,8 +566,8 @@ func (s *xhttpSession) deliver(payload []byte) bool {
 
 	for len(payload) > 0 {
 		n := len(payload)
-		if n > maxUploadChunk {
-			n = maxUploadChunk
+		if chunk := t.uploadChunk(); int64(n) > chunk {
+			n = int(chunk)
 		}
 
 		chunk := payload[:n]
