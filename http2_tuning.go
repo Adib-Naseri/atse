@@ -8,20 +8,20 @@ import (
 
 // http2Tune is the h2c server configuration for the public side.
 //
-// Defaults are 1 MiB for both the connection and the per-stream receive
-// window. Every phone-facing XHTTP session shares one connection, so with 1 MiB
-// a download that fills the connection window stalls the uploads on the same
-// connection until the phone drains it: that is the bursty, chunk-by-chunk
-// arrival. 64 MiB per connection / 16 MiB per stream decouple them.
+// r12: 4 MiB per connection / 1 MiB per stream. r11 advertised 64/16 MiB,
+// letting the phone queue tens of MB of upload on the one connection that
+// carries every XHTTP session, ahead of small requests. The domestic leg
+// RTT is <20 ms, so 4 MiB still allows ~200 MB/s of window: no throughput
+// loss, far less queue. (These knobs control only our receive direction.)
 //
 // Only clients that negotiate h2c get this; an HTTP/1.1 client is passed
 // through untouched by the h2c handler.
 func http2Tune() *http2.Server {
 	return &http2.Server{
-		MaxConcurrentStreams:         512,
-		MaxReadFrameSize:             1 << 20,
-		MaxUploadBufferPerConnection: 64 << 20,
-		MaxUploadBufferPerStream:     16 << 20,
+		MaxConcurrentStreams:         256,
+		MaxReadFrameSize:             64 << 10, // 1 MiB DATA frames head-of-line block the shared connection
+		MaxUploadBufferPerConnection: 4 << 20,
+		MaxUploadBufferPerStream:     1 << 20,
 		IdleTimeout:                  10 * time.Minute,
 	}
 }
