@@ -5,27 +5,66 @@ package main
 import (
 	"log"
 	"net"
+	"os"
+	"os/exec"
 	"sync"
 	"syscall"
 	"unsafe"
 )
 
-// Linux socket tuning. Everything here is best effort: if the kernel refuses an
-// option the connection simply keeps its defaults.
+// Linux socket and stack tuning. Per-socket work is best effort; the sysctl
+// pass is best effort too (a container without NET_ADMIN just logs it).
 
 const (
-	optTCPNoDelay       = 1  // TCP_NODELAY
-	optTCPInfo          = 11 // TCP_INFO
-	optTCPQuickack      = 12 // TCP_QUICKACK
-	optTCPCongestion    = 13 // TCP_CONGESTION
-	optTCPThinLinear    = 16 // TCP_THIN_LINEAR_TIMEOUTS
-	optTCPThinDupack    = 17 // TCP_THIN_DUPACK
-	optTCPNotsentLowat  = 25 // TCP_NOTSENT_LOWAT
+	optTCPNoDelay       = 1
+	optTCPInfo          = 11
+	optTCPQuickack      = 12
+	optTCPCongestion    = 13
+	optTCPThinLinear    = 16
+	optTCPThinDupack    = 17
+	optTCPNotsentLowat  = 25
 	tcpInfoMinBytes     = 104
 	congestionPreferred = "bbr"
 )
 
-var bbrWarned sync.Once
+var (
+	bbrWarned  sync.Once
+	sysctlOnce sync.Once
+)
+
+// sysctlTune prepares the stack for a long fat path to the CDN edge.
+//
+// slow_start_after_idle=0 is the single most important line: with it on (the
+// default) every idle gap collapses cwnd back to the 10-packet initial window,
+// so each burst of a request-heavy page restarts from ~14 KB in flight and the
+// user watches a 50 KB image arrive in four visible steps. BBR plus fq keeps
+// the window where the path can carry it without CUBIC's loss-triggered
+// collapse on a congested border link. The buffer maxima let the BDP of a
+// ~100 ms path be reached at all.
+func sysctlTune() {
+	sysctlOnce.Do(func() {
+		if _, err := exec.LookPath("modprobe"); err == nil {
+			_ = exec.Command("modprobe", "tcp_bbr").Run()
+			_ = exec.Command("modprobe", "sch_fq").Run()
+		}
+
+		set := func(path, value string) {
+			if err := os.WriteFile(path, []byte(value+"\n"), 0o644); err != nil {
+				log.Printf("sysctl %s=%s not applied: %v (set it on the host or in compose)", path, value, err)
+			}
+		}
+
+		set("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0")
+		set("/proc/sys/net/ipv4/tcp_mtu_probing", "1")
+		set("/proc/sys/net/ipv4/tcp_fastopen", "3")
+		set("/proc/sys/net/core/rmem_max", "33554432")
+		set("/proc/sys/net/core/wmem_max", "33554432")
+		set("/proc/sys/net/ipv4/tcp_rmem", "4096 262144 33554432")
+		set("/proc/sys/net/ipv4/tcp_wmem", "4096 262144 33554432")
+		set("/proc/sys/net/core/default_qdisc", "fq")
+		set("/proc/sys/net/ipv4/tcp_congestion_control", "bbr")
+	})
+}
 
 func withFD(c net.Conn, fn func(fd int)) bool {
 	sc, ok := c.(syscall.Conn)
@@ -41,21 +80,12 @@ func withFD(c net.Conn, fn func(fd int)) bool {
 	return rc.Control(func(fd uintptr) { fn(int(fd)) }) == nil
 }
 
-// tuneTCP sets BBR (loss-tolerant congestion control: the default CUBIC treats
-// the random loss of a congested border link as congestion and collapses),
-// limits the unsent data in the kernel send queue (so priority decisions made
-// in this program are not buried under megabytes already queued), and, for the
+// tuneTCP sets BBR, bounds the unsent data in the kernel send queue so priority
+// decisions here are not buried under megabytes already queued, and, for the
 // thin interactive tunnels, linear retransmit timeouts.
 func tuneTCP(c net.Conn, notsentLowat int, thin bool) (bbr, lowat bool) {
 	withFD(c, func(fd int) {
-		// Explicit (Go usually defaults accepted sockets to NODELAY, but
-		// never rely on it): a delayed small frame behind Nagle costs a
-		// full delayed-ACK cycle on every request/response exchange.
 		_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, optTCPNoDelay, 1)
-
-		// Ask for immediate ACKs at connection start (the kernel decays
-		// this back to delayed ACK on its own): removes a delayed-ACK
-		// stall from the first request/response exchanges.
 		_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, optTCPQuickack, 1)
 
 		if err := syscall.SetsockoptString(fd, syscall.IPPROTO_TCP, optTCPCongestion, congestionPreferred); err == nil {
