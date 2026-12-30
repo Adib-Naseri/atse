@@ -4,7 +4,9 @@ package main
 
 import "net"
 
-// Socket tuning and TCP statistics are Linux-only; elsewhere they do nothing.
+// Nothing to tune away from Linux; these keep the callers compiling.
+
+func sysctlTune() {}
 
 func tuneTCP(_ net.Conn, _ int, _ bool) (bbr, lowat bool) { return false, false }
 
