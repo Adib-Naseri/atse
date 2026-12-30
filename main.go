@@ -23,113 +23,57 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"golang.org/x/net/http2/h2c"
 )
 
+// Revision 11 - wire-speed repair. From live /health: cwndPackets 10 on every
+// tunnel at 91 ms RTT (~160 KB/s per tunnel ceiling), bbrNotApplied 8352 with
+// bbrApplied 0, 920-byte XHTTP upload POSTs, origin pool off 23% of the time.
+//
+//  - The kernel is tuned by the program itself (tuning_linux.go sysctlTune):
+//    BBR, fq, tcp_slow_start_after_idle=0, real buffer maxima. cwnd collapsing
+//    to 10 after every idle gap is what made small objects arrive in visible
+//    14 KB steps.
+//  - h2c with 64 MiB connection / 16 MiB stream receive windows
+//    (http2_tuning.go): one connection carries every phone-facing XHTTP
+//    session, so 1 MiB defaults made downloads starve uploads.
+//  - maxPreReadyBytes 64 KB -> 1 MB: a cold origin dial is ~3 RTT and a phone
+//    outran the old budget before READY, which closed the stream.
+//  - maxStreams 192 -> 256 (Worker in sync); readyTimeout 9 s -> 6 s so a bad
+//    dial fails fast instead of hanging.
+//  - Per-stream window 2 MB -> 4 MB; non-bp credit batches 4-64 KB ->
+//    16-128 KB; tunnel TCP_NOTSENT_LOWAT 96 KB -> 64 KB (it was above a 14 KB
+//    cwnd and barely engaged).
+//  - /health reports xhttpPostBytesPerPost so upload coalescing is verifiable.
+//
 // Revision 10 - throughput repair:
 //  - Tunnel scoring penalties for RTT/retransmits are tie-breakers again
 //    (max ~20 total, was up to 90): at r9 weights one "best" tunnel could
-//    absorb dozens of streams before its stream-count score caught up,
-//    piling everything onto a single socket.
+//    absorb dozens of streams before its stream-count score caught up.
 //  - Accepted connections get TCP_NOTSENT_LOWAT=32KB (was a copy-pasted
-//    256KB from tunnel tuning): keeps this host's queue shallow so small
-//    frames are not buried behind bulk unsent data.
+//    256KB from tunnel tuning).
 //
-// Revision 9 - adaptive tunnel (live signal-driven tuning):
-//  - Credit batching follows measured tunnel rate (10 ms of data, 4-64 KB)
-//    instead of a fixed threshold; upload chunk size follows measured
-//    retransmits/RTT (16 KB lossy -> 128 KB clean); tunnel scoring for new
-//    streams includes propagation RTT and retransmit rate, so streams steer
-//    away from a degrading path without manual intervention. See
-//    creditBatchFor / uploadChunkFor / tunnel.score.
+// Revision 9 - adaptive tunnel: credit batching follows measured tunnel rate;
+// upload chunk size follows measured retransmits/RTT; tunnel scoring includes
+// propagation RTT and retransmit rate. See creditBatchFor / uploadChunkFor /
+// tunnel.score.
 //
-// Revision 8 - XHTTP (packet-up) public endpoint + speed fixes:
+// Revision 8 - XHTTP (packet-up) public endpoint (xhttp.go): a long download
+// GET plus sequenced upload POSTs, paired by session id and resequenced here
+// exactly like Xray's own hub does, on its own path. The tunnel protocol is v6:
+// OPEN carries one byte (1 = WS origin, 2 = XHTTP origin).
 //
-//  - The public side now also speaks XHTTP packet-up (see xhttp.go): a long
-//    download GET plus sequenced upload POSTs, paired by session id and
-//    resequenced here exactly like Xray's own hub does. It lives on its own
-//    path (PUBLIC_XHTTP_PATH, default .../8472915368/current-location) so the WS
-//    and XHTTP links can coexist and be moved independently. The tunnel
-//    protocol is v6: OPEN now carries one byte (1 = WS origin, 2 = XHTTP
-//    origin) and the Worker dials the matching origin leg.
-//  - Download batching FIXED: queued tunnel messages are coalesced into one
-//    WebSocket write of up to MAX_BATCH_KB (default 256 KB) instead of one
-//    tiny frame (and one syscall / TLS record) per origin chunk. It only
-//    merges what is already queued, so it adds no delay to live traffic.
-//  - Upload chunks 32 KB -> 64 KB, spill reads 32 KB -> 256 KB, WebSocket
-//    buffers 32/64 KB -> 64 KB (user) and 256 KB (tunnel).
-//  - Credit tail flush: the download credit loop now also runs on a 100 ms
-//    tick, so a final fragment smaller than the 64 KB credit threshold can
-//    no longer sit ungranted while the Worker holds the last bytes.
-//  - TCP_NODELAY set explicitly on tunnel and phone sockets (tuning_linux.go).
+// Revision 7 - the credit window is the bandwidth-delay product instead of
+// 0.3 s of throughput (which could never grow on a >300 ms path); priority
+// writes; Linux socket tuning; per-tunnel RTT/jitter/kernel statistics; path
+// doctor.
 //
-// Revision 7 - your Instagram benchmark (comment GIFs/images that load slowly):
+// Revision 6 - tunnel health pings and suspect tunnels; upload flow control
+// with Worker-returned credit; WORKER_START_URL kicking; recentEvents history.
 //
-//  - FIXED: the credit window was 0.3 s of tunnel throughput. On a path with
-//    more than ~300 ms round trip it could never grow, capping every stream at
-//    about 512 KB per round trip (measured: 1.4 MB/s at 400 ms with a 30 MB/s
-//    link). It is now the bandwidth-delay product (measured propagation RTT
-//    + 100 ms) of what the tunnel carries.
-//  - Optional "interactive first" (INTERACTIVE_HOLD_MS, off by default): while a
-//    new connection is loading, the credit of bulk streams on the same tunnel is
-//    held back briefly. Measured: -18% bulk speed, no latency gain, so it is off.
-//  - Priority writes: control frames and the first 128 KB of every stream jump
-//    ahead of bulk upload chunks when writing to a tunnel.
-//  - Linux socket tuning (BBR, TCP_NOTSENT_LOWAT, thin-stream timeouts) for the
-//    tunnels and the phone sockets; see tuning_linux.go.
-//  - Measurement: per-tunnel RTT percentiles, jitter, kernel TCP statistics
-//    (retransmits, cwnd, ...) and the same for the phone side, so it is visible
-//    whether time is lost on the border link or in front of it.
-//  - Path doctor: a tunnel whose propagation RTT is much worse than the best
-//    one is reconnected, which can land on a better path.
-//
-// Revision 6 - what the logs of revision 5 showed, and what this does about it:
-//
-//  - Tunnel health. The relay now pings every tunnel every 3 seconds and
-//    measures the round trip. A tunnel that has been silent for 8 s is
-//    "suspect" and gets no new streams (before, a stalled tunnel kept
-//    receiving them and every one of them waited for the 15 s READY timeout);
-//    one silent for 30 s is closed. A ping unanswered for 3 s counts at once. /health shows rtt/idle/suspect per tunnel.
-//  - Upload flow control. A stream may only have a limited amount of upload
-//    data in flight to the Worker (about 0.3 s of what the tunnel carries, 512 KB
-//    to 4 MB). The Worker returns credit as it passes data on to the origin and
-//    holds it back while the origin is congested, so a big upload can no longer
-//    flood the tunnel (delaying every new connection behind it) or pile up in
-//    the Worker's memory, and the phone is slowed by real TCP backpressure.
-//  - The relay can wake the Worker: with WORKER_START_URL set it calls the
-//    Worker's /start when no tunnel is connected, instead of waiting for the
-//    Worker's own reconnect timer or cron.
-//  - /health keeps a history (recentEvents) of tunnel connects, disconnects
-//    and their reasons, so a problem that is over can still be diagnosed.
-//  - READY timeout 15 s -> 9 s.
-//
-// Revision 5 - why large downloads used to die ("unexpected end of stream"):
-//
-// Nothing on this path can tell the origin to slow down, so when a download is
-// faster than the user's connection the surplus has to wait somewhere. Every
-// earlier version waited in a RAM queue with a small cap and, when the cap was
-// hit, closed the stream. Browsers see that as "unexpected end of stream" and
-// start over. Telegram works because it downloads in small request/response
-// chunks, so nothing ever piles up.
-//
-// What this revision does about it:
-//  - The per-stream download queue lives in RAM first and then spills to disk
-//    (many GB), so a slow user can no longer trigger a kill. A stream is only
-//    closed if RAM *and* disk caps are both exhausted.
-//  - Credit (WINDOW frames) is returned when data is RECEIVED from the tunnel,
-//    not when it is delivered, so a slow user never backs up the shared tunnel
-//    and never makes the Worker hold a backlog. If the Worker uses real
-//    backpressure (raw-socket origin mode, flag from the Worker) credit is
-//    instead returned on delivery, which slows the origin itself.
-//  - Credit windows follow the tunnel's measured speed (about 0.3 s of data,
-//    512 KB to 4 MB, shared by the bulk streams on it): big enough that one
-//    stream is not limited to window/RTT, small enough that small requests
-//    do not queue behind a download.
-//  - Write timeouts are far longer: a mobile link that stalls for 15 seconds
-//    no longer kills the user's stream (10 s before) or the whole tunnel.
-//  - New streams avoid tunnels that currently carry a bulk download.
-//
-// Plus everything from revision 4 (parallel tunnels, pipelined first bytes,
-// flush-before-close, /health on the tunnel path).
+// Revision 5 - per-stream download queue in RAM then disk so a slow user can
+// no longer trigger a kill; credit returned on receive unless the Worker uses
+// real backpressure; long write timeouts; new streams avoid bulk tunnels.
 
 const (
 	tunnelSecret = "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49"
@@ -158,26 +102,26 @@ const (
 
 	// Limit protection (keep in sync with the Worker).
 	maxPayload = 2 * 1024 * 1024
-	maxStreams = 192 // across all tunnels
+	maxStreams = 256 // across all tunnels
 
 	maxTunnelSlots = 8
 
 	// Flow control. The Worker starts every stream with initialWindow bytes of
 	// credit; sustained downloads are granted extra credit up to maxWindow.
-	initialWindow = 2 * 1024 * 1024
-	maxWindow     = 8 * 1024 * 1024
-	// Bytes of pending credit before a WINDOW frame is sent (non-bp
-	// streams). 16 KB keeps grant quantization at ~13 ms even on a
-	// 10 Mbps trickle; bp streams (XHTTP, raw-socket WS) bypass this
-	// entirely and are credited immediately on delivery (see addCredit).
-	creditThreshold = 16 * 1024
+	initialWindow = 4 * 1024 * 1024
+	maxWindow     = 16 * 1024 * 1024
+	// Bytes of pending credit before a WINDOW frame is sent (non-bp streams).
+	// bp streams (XHTTP, raw-socket WS) bypass this and are credited
+	// immediately on delivery (see addCredit).
+	creditThreshold = 32 * 1024
 
 	// A stream that received more than bulkBytes in the last 2 seconds counts
 	// as a bulk download when choosing a tunnel for a new stream.
 	bulkBytes = 2 * 1024 * 1024
 
 	// Data a user may send before the Worker confirms the origin is connected.
-	maxPreReadyBytes = 64 * 1024
+	// Keep in sync with the Worker's MAX_PENDING_BYTES.
+	maxPreReadyBytes = 1024 * 1024
 
 	// Uploads larger than this are split so one heavy stream cannot hold the
 	// shared tunnel write lock for long.
@@ -191,7 +135,7 @@ const (
 	// that is already queued is merged, so live traffic is not delayed.
 	defaultBatchBytes = 256 * 1024
 
-	readyTimeout   = 9 * time.Second
+	readyTimeout   = 6 * time.Second
 	tunnelWaitTime = 3 * time.Second
 
 	tunnelPingEvery   = 20 * time.Second
@@ -915,14 +859,10 @@ func (t *tunnel) score(now time.Time) int {
 		}
 	}
 
-	// Path quality (live measurements): steer new streams away from a
-	// tunnel whose propagation RTT or retransmit rate has degraded. This
-	// is what makes placement adaptive on lossy links (e.g. congested
-	// ISP paths): the penalty is relative, so equal tunnels tie.
-	// Tie-breakers only (max ~20 total): at r9 weights (up to 90) the
-	// least-penalized tunnel absorbed dozens of streams before its
-	// stream count could compete, piling a phone's whole session onto
-	// one socket.
+	// Path quality (live measurements): steer new streams away from a tunnel
+	// whose propagation RTT or retransmit rate has degraded. Tie-breakers
+	// only (max ~20 total): at r9 weights the least-penalized tunnel absorbed
+	// dozens of streams before its stream count could compete.
 	if ms := t.rttMinNs.Load(); ms > 0 {
 		penalty := int(ms/int64(time.Millisecond)) / 100
 
@@ -1230,16 +1170,13 @@ func (t *tunnel) drainStream(s *stream) {
 	}
 }
 
-// write sends one frame. The header and payload go straight into the
-// WebSocket writer, so there is no per-frame allocation or payload copy.
 // prioLock is a two-class mutex with direct hand-off. Waiting high-priority
 // writers (control frames, the first bytes of a stream) go before waiting
 // low-priority ones (bulk chunks); inside a class it is strictly first come,
 // first served; and ownership is handed to the next waiter on Unlock, so a
 // writer that keeps locking and unlocking can never barge past waiting ones.
 // After 16 high grants in a row one low waiter is let through, so bulk is never
-// starved. (A plain condition-variable version let a busy writer starve a
-// waiting one for many seconds.)
+// starved.
 type prioLock struct {
 	mu    sync.Mutex
 	held  bool
@@ -1564,7 +1501,7 @@ func (t *tunnel) sampleRate(now time.Time) {
 }
 
 // creditBatchFor is the adaptive non-bp credit grant batch: about 10 ms of
-// what the tunnel currently carries, clamped to [4 KB, 64 KB]. On a slow or
+// what the tunnel currently carries, clamped to [16 KB, 128 KB]. On a slow or
 // lossy path grants stay frequent (low quantization jitter); on a fast clean
 // path they coalesce. bp streams bypass this (immediate credit).
 func creditBatchFor(rate float64) int64 {
@@ -1574,12 +1511,12 @@ func creditBatchFor(rate float64) int64 {
 
 	v := int64(rate * 0.010)
 
-	if v < 4*1024 {
-		return 4 * 1024
+	if v < 16*1024 {
+		return 16 * 1024
 	}
 
-	if v > 64*1024 {
-		return 64 * 1024
+	if v > 128*1024 {
+		return 128 * 1024
 	}
 
 	return v
@@ -1605,8 +1542,7 @@ func uploadChunkFor(retransPerMin float64, rttMin time.Duration) int64 {
 // the tunnel carries during 1.25 propagation round trips plus 100 ms,
 // shared by the bulk streams on it. It has to cover the bandwidth-delay
 // product or the stream cannot reach the tunnel's speed, and it must not be
-// much more or everybody else queues behind it. (rate*0.3 s, used before, could
-// never grow on paths slower than 300 ms.)
+// much more or everybody else queues behind it.
 func windowFor(rate float64, rttMin time.Duration, bulk int) int64 {
 	if bulk < 1 {
 		bulk = 1
@@ -1617,10 +1553,9 @@ func windowFor(rate float64, rttMin time.Duration, bulk int) int64 {
 		base = 200 * time.Millisecond // not measured yet
 	}
 
-	// A ping that queued behind bulk data looks like a long round trip; trusting
-	// it would grow the windows, which queues more data, which lengthens the
-	// ping... Never assume more than 800 ms of propagation. (The Worker also
-	// answers pings with high priority, so loaded pings stay close to the truth.)
+	// A ping that queued behind bulk data looks like a long round trip;
+	// trusting it would grow the windows, which queues more data, which
+	// lengthens the ping... Never assume more than 800 ms of propagation.
 	if base > 800*time.Millisecond {
 		base = 800 * time.Millisecond
 	}
@@ -1628,7 +1563,6 @@ func windowFor(rate float64, rttMin time.Duration, bulk int) int64 {
 	// 1.25 x the propagation RTT + 100 ms: credit takes a little longer than
 	// the bare RTT to cycle (batching, serialization), so with exactly one RTT
 	// the measured rate stays below window/RTT and the window never grows.
-	// With this margin it grows by >= 25% per sample until the tunnel is full.
 	limit := int64(rate*(1.25*base.Seconds()+0.1)) / int64(bulk)
 
 	if limit < initialWindow {
@@ -2094,8 +2028,7 @@ func (a *application) runPathDoctor() {
 }
 
 // sampleAck measures how fast the Worker takes our upload data (from its
-// credit frames) and derives the per-stream upload window: about 0.3 s of what
-// the tunnel carries, shared by the streams that are uploading.
+// credit frames) and derives the per-stream upload window.
 func (t *tunnel) sampleAck(now time.Time) {
 	if t.ackAt.IsZero() {
 		t.ackAt, t.ackPrev = now, t.ackBytes.Load()
@@ -2449,7 +2382,7 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if bbr, _ := tuneTCP(ws.UnderlyingConn(), 96*1024, true); bbr {
+	if bbr, _ := tuneTCP(ws.UnderlyingConn(), 64*1024, true); bbr {
 		a.tuneBBR.Add(1)
 	} else {
 		a.tuneNoBBR.Add(1)
@@ -2728,13 +2661,19 @@ func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result := map[string]any{
-		"version":             "2r10",
+		"version":             "2r11",
 		"publicWSPath":        a.cfg.publicWSPath,
 		"publicXHTTPPath":     a.cfg.publicXHTTPPath,
 		"xhttpSessions":       a.xhttpSessionCount(),
 		"xhttpStreamsOpened":  a.xhttpOpened.Load(),
 		"xhttpUploadPosts":    a.xhttpPosts.Load(),
 		"xhttpUploadBytes":    a.xhttpPostBytes.Load(),
+		"xhttpPostBytesPerPost": func() int64 {
+			if p := a.xhttpPosts.Load(); p > 0 {
+				return a.xhttpPostBytes.Load() / int64(p)
+			}
+			return 0
+		}(),
 		"tunnel":              map[bool]string{true: "connected", false: "disconnected"}[tunnels > 0],
 		"tunnelsConnected":    tunnels,
 		"tunnels":             perTunnel,
@@ -2816,7 +2755,9 @@ func (a *application) handler() http.Handler {
 		http.NotFound(w, r)
 	})
 
-	return mux
+	// h2c so an XHTTP client that negotiates HTTP/2 gets the enlarged windows
+	// from http2_tuning.go; an HTTP/1.1 client is passed straight through.
+	return h2c.NewHandler(mux, http2Tune())
 }
 
 // runKicker wakes the Worker when no tunnel is connected: it calls the
@@ -3007,6 +2948,7 @@ func main() {
 	}
 
 	loadConfig()
+	sysctlTune()
 
 	app := newApplication(secret)
 
@@ -3060,7 +3002,7 @@ func main() {
 	}
 
 	log.Printf(
-		"relay r8 on %s; public WS path %s; public XHTTP path %q; tunnel path %s; max streams %d; queue RAM %d MB (%d MB per stream), disk queue %s",
+		"relay r11 on %s; public WS path %s; public XHTTP path %q; tunnel path %s; max streams %d; queue RAM %d MB (%d MB per stream), disk queue %s",
 		server.Addr,
 		cfg.publicWSPath,
 		cfg.publicXHTTPPath,
