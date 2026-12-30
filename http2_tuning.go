@@ -12,7 +12,7 @@ import (
 // window. Every phone-facing XHTTP session shares one connection, so with 1 MiB
 // a download that fills the connection window stalls the uploads on the same
 // connection until the phone drains it: that is the bursty, chunk-by-chunk
-// arrival. 64 MiB per connection / 16 MiB per stream decouples them.
+// arrival. 64 MiB per connection / 16 MiB per stream decouple them.
 //
 // Only clients that negotiate h2c get this; an HTTP/1.1 client is passed
 // through untouched by the h2c handler.
