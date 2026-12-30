@@ -1,4 +1,4 @@
-module arvan-t-s
+module arvan-tunnel-server
 
 go 1.22
 
