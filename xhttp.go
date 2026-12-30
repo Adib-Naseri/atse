@@ -46,6 +46,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -62,13 +63,26 @@ const (
 	// with larger packets while keeping handler memory bounded.
 	xhttpMaxPostBody = 8 << 20
 
-	// Out-of-order upload packets buffered per session before the session
-	// is torn down (Xray's queue uses scMaxBufferedPosts, default 30; the
-	// client normally keeps far fewer in flight, so 128 is generous).
-	xhttpMaxBufferedPackets = 128
+	// Out-of-order upload packets buffered per session. Bounded by bytes
+	// (and a generous packet count): exceeding the bound applies
+	// backpressure (the pump stops taking packets, POST handlers block,
+	// client concurrency self-limits) instead of killing the session,
+	// which converted one slow POST into a full upload restart.
+	xhttpMaxBufferedPackets = 1024
+	xhttpMaxBufferedBytes   = 8 << 20
+
+	// A missing seq for this long means a POST was lost, not delayed:
+	// close cleanly so the client reconnects instead of hanging forever.
+	xhttpGapTimeout = 5 * time.Second
 
 	// POST handlers waiting to hand a packet to the session pump.
-	xhttpPushChanCap = 256
+	xhttpPushChanCap = 64
+
+	// In-order packets already queued are coalesced into one tunnel
+	// delivery up to this size (zero added latency: only data already
+	// here is merged). Tiny phone posts otherwise stay tiny frames all
+	// the way to the origin.
+	xhttpCoalesceBytes = 64 * 1024
 )
 
 var errXHTTPNoTunnel = errors.New("tunnel unavailable")
@@ -145,6 +159,9 @@ type xhttpSession struct {
 	created   chan struct{} // closed when tunnel/stream assignment finished
 
 	getBound atomic.Bool
+	getGen   atomic.Uint64 // download GET generation; a newer GET takes over
+	getMu    sync.Mutex    // serialises takeover vs batch take/write
+	streamUp atomic.Bool   // upload is one streaming POST (no seq)
 
 	pushCh chan xhttpPacket
 
@@ -347,12 +364,15 @@ func (a *application) handleXHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch len(parts) {
-	case 1: // download
-		if r.Method != http.MethodGet {
-			http.Error(w, "packet-up: POSTs carry a seq segment", http.StatusMethodNotAllowed)
-			return
+	case 1: // download GET, or stream-up upload POST (no seq segment)
+		switch r.Method {
+		case http.MethodGet:
+			a.serveXHTTPDownload(w, r, sessionID)
+		case http.MethodPost, http.MethodPut, http.MethodPatch:
+			a.serveXHTTPStreamUp(w, r, sessionID)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
-		a.serveXHTTPDownload(w, r, sessionID)
 	case 2: // upload packet
 		seq, err := strconv.ParseUint(parts[1], 10, 64)
 		if err != nil {
@@ -379,15 +399,23 @@ func (a *application) serveXHTTPDownload(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	if !sess.getBound.CompareAndSwap(false, true) {
-		http.Error(w, "duplicate download on session", http.StatusForbidden)
-		return
-	}
-
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
+	}
+
+	// A second GET takes over from the first instead of 403: after a front
+	// proxy drops the download response half-open, the client reopens the
+	// GET while the old handler still looks bound, and refusing it killed
+	// the session. The older loop notices its generation is stale and exits
+	// without closing the session.
+	sess.getMu.Lock()
+	gen := sess.getGen.Add(1)
+	sess.getMu.Unlock()
+	sess.getBound.Store(true)
+	if sess.stream != nil {
+		sess.stream.wake() // let the superseded loop notice and exit
 	}
 
 	h := w.Header()
@@ -397,31 +425,42 @@ func (a *application) serveXHTTPDownload(w http.ResponseWriter, r *http.Request,
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush() // bind the session and let the client start reading now
 
-	defer sess.close()
+	defer func() {
+		if sess.getGen.Load() == gen {
+			sess.close()
+		}
+	}()
 
 	// Client went away (or the front proxy dropped the response): end the
-	// stream instead of leaking it until the origin notices.
+	// stream instead of leaking it until the origin notices. Only the
+	// current generation may close the session.
 	go func() {
 		select {
 		case <-r.Context().Done():
-			sess.close()
+			if sess.getGen.Load() == gen {
+				sess.close()
+			}
 		case <-sess.done:
 		}
 	}()
 
-	sess.downloadLoop(w, flusher)
+	sess.downloadLoop(w, flusher, gen)
 }
 
 // downloadLoop is the XHTTP twin of tunnel.userWriter: it drains the
 // stream's queue to the HTTP response, flushing after every batch.
-func (s *xhttpSession) downloadLoop(w io.Writer, flusher http.Flusher) {
+func (s *xhttpSession) downloadLoop(w io.Writer, flusher http.Flusher, gen uint64) {
 	a := s.app
 	t := s.tunnel
 	st := s.stream
 
 	var batch [][]byte
+	var buf []byte // coalesced batch, one Write+Flush per batch
 
 	for {
+		if s.getGen.Load() != gen {
+			return // superseded by a newer download GET
+		}
 		select {
 		case <-st.done:
 			return
@@ -437,35 +476,47 @@ func (s *xhttpSession) downloadLoop(w io.Writer, flusher http.Flusher) {
 				default:
 				}
 
+				s.getMu.Lock()
+				if s.getGen.Load() != gen {
+					s.getMu.Unlock()
+					return
+				}
+
 				var closing, alive bool
 				var err error
 
 				batch, closing, alive, err = st.take(a, batch)
 				if err != nil {
+					s.getMu.Unlock()
 					log.Printf("xhttp session %s: disk queue error: %v", s.id, err)
 					return
 				}
 				if !alive {
+					s.getMu.Unlock()
 					return
 				}
 
 				if len(batch) > 0 {
-					size := 0
+					// One Write per batch: many small Writes became many
+					// small h2 DATA frames to the phone.
+					buf = buf[:0]
 					for _, p := range batch {
-						n, werr := w.Write(p)
-						size += n
-						if werr != nil {
-							return
-						}
+						buf = append(buf, p...)
+					}
+					if _, werr := w.Write(buf); werr != nil {
+						s.getMu.Unlock()
+						return
 					}
 					flusher.Flush()
+					s.getMu.Unlock()
 
-					if st.bp.Load() && !st.remoteClosed.Load() {
-						t.addCredit(st, size)
+					if !st.remoteClosed.Load() {
+						t.addCredit(st, len(buf))
 					}
 
 					continue
 				}
+				s.getMu.Unlock()
 
 				if closing {
 					return // everything delivered; HTTP response just ends
@@ -473,6 +524,50 @@ func (s *xhttpSession) downloadLoop(w io.Writer, flusher http.Flusher) {
 
 				break
 			}
+		}
+	}
+}
+
+// serveXHTTPStreamUp is the stream-up upload shape: one long-lived POST
+// whose body is the upload byte stream (no seq, no reordering, no post
+// interval). Bytes are forwarded as they arrive. Note: a front proxy/CDN
+// that buffers request bodies defeats this; packet-up remains the safe
+// default through such middleboxes.
+func (a *application) serveXHTTPStreamUp(w http.ResponseWriter, r *http.Request, sessionID string) {
+	sess, err := a.xhttpSessionFor(r, sessionID)
+	if err != nil {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "tunnel unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !sess.streamUp.CompareAndSwap(false, true) {
+		http.Error(w, "duplicate stream-up upload on session", http.StatusForbidden)
+		return
+	}
+
+	// Do NOT send response headers early: on an HTTP/1.1 hop (front proxy
+	// to this server) an early response makes the peer stop sending the
+	// request body. The implicit 200 goes out when the upload ends;
+	// h2 clients stream DATA frames regardless of response headers.
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	a.xhttpStreamUp.Add(1)
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := r.Body.Read(buf)
+		if n > 0 {
+			a.xhttpPosts.Add(1)
+			a.xhttpPostBytes.Add(int64(n))
+			chunk := append([]byte(nil), buf[:n]...)
+			if !sess.deliver(chunk) {
+				sess.close()
+				return
+			}
+		}
+		if rerr != nil {
+			// Upload side finished. The download GET owns session teardown;
+			// if it never bound, the session TTL reaper applies.
+			return
 		}
 	}
 }
@@ -485,6 +580,7 @@ func (a *application) serveXHTTPUpload(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(30 * time.Second))
 	body, err := io.ReadAll(io.LimitReader(r.Body, xhttpMaxPostBody+1))
 	if err != nil {
 		http.Error(w, "bad body", http.StatusBadRequest)
@@ -515,43 +611,97 @@ func (a *application) serveXHTTPUpload(w http.ResponseWriter, r *http.Request, s
 // order, leave for the tunnel strictly in seq order.
 func (s *xhttpSession) uploadPump() {
 	st := s.stream
+	defer s.close() // a dead pump must not black-hole the session
+
+	var heapBytes int64
+	var gapSince time.Time
+	gapTick := time.NewTicker(500 * time.Millisecond)
+	defer gapTick.Stop()
+
+	insert := func(pkt xhttpPacket) {
+		if pkt.seq < s.nextSeq {
+			return // duplicate of an already-delivered packet
+		}
+		at := sort.Search(len(s.heap), func(i int) bool { return s.heap[i].seq >= pkt.seq })
+		if at < len(s.heap) && s.heap[at].seq == pkt.seq {
+			return // duplicate of a buffered packet: inserting it wedged
+			// the pump forever once nextSeq passed it (r11 upload freeze)
+		}
+		s.heap = append(s.heap, xhttpPacket{})
+		copy(s.heap[at+1:], s.heap[at:])
+		s.heap[at] = pkt
+		heapBytes += int64(len(pkt.payload))
+	}
 
 	for {
+		// Backpressure instead of session kill: when the reorder buffer is
+		// full, stop taking packets; POST handlers block and the client's
+		// post concurrency self-limits until the gap fills.
+		var pushCh chan xhttpPacket
+		if len(s.heap) < xhttpMaxBufferedPackets && heapBytes < xhttpMaxBufferedBytes {
+			pushCh = s.pushCh
+		}
+
 		select {
 		case <-s.done:
 			return
 		case <-st.done:
-			s.close()
 			return
-		case pkt := <-s.pushCh:
-			if pkt.seq < s.nextSeq {
-				continue // duplicate of an already-delivered packet
-			}
-
-			// Insert keeping the heap sorted by seq.
-			at := sort.Search(len(s.heap), func(i int) bool { return s.heap[i].seq >= pkt.seq })
-			s.heap = append(s.heap, xhttpPacket{})
-			copy(s.heap[at+1:], s.heap[at:])
-			s.heap[at] = pkt
-
-			if len(s.heap) > xhttpMaxBufferedPackets {
-				log.Printf("xhttp session %s: too many buffered upload packets, closing", s.id)
-				s.close()
-				return
-			}
-
-			for len(s.heap) > 0 && s.heap[0].seq == s.nextSeq {
-				p := s.heap[0]
-				s.heap = s.heap[1:]
-				s.nextSeq++
-
-				if len(p.payload) == 0 {
-					continue
-				}
-
-				if !s.deliver(p.payload) {
+		case now := <-gapTick.C:
+			if len(s.heap) > 0 && s.heap[0].seq > s.nextSeq {
+				if gapSince.IsZero() {
+					gapSince = now
+				} else if now.Sub(gapSince) > xhttpGapTimeout {
+					log.Printf("xhttp session %s: upload seq %d missing for %s, closing for clean reconnect", s.id, s.nextSeq, xhttpGapTimeout)
 					return
 				}
+			} else {
+				gapSince = time.Time{}
+			}
+			continue
+		case pkt := <-pushCh:
+			insert(pkt)
+		}
+
+		// Drain everything already queued (non-blocking) so coalescing
+		// below sees the full burst, with zero added latency when idle.
+	drain:
+		for {
+			select {
+			case pkt := <-s.pushCh:
+				insert(pkt)
+			default:
+				break drain
+			}
+		}
+
+		for len(s.heap) > 0 && s.heap[0].seq == s.nextSeq {
+			// Coalesce consecutive in-order packets already here into one
+			// delivery: tiny phone posts must not stay tiny tunnel frames.
+			var merged []byte
+			for len(s.heap) > 0 && s.heap[0].seq == s.nextSeq &&
+				len(merged)+len(s.heap[0].payload) <= xhttpCoalesceBytes {
+				p := s.heap[0]
+				s.heap[0] = xhttpPacket{}
+				s.heap = s.heap[1:]
+				s.nextSeq++
+				heapBytes -= int64(len(p.payload))
+				merged = append(merged, p.payload...)
+			}
+			if len(s.heap) == 0 {
+				s.heap = nil // release backing array of delivered packets
+			}
+			if len(merged) == 0 {
+				// Head packet alone exceeds the coalesce size: deliver as-is.
+				p := s.heap[0]
+				s.heap[0] = xhttpPacket{}
+				s.heap = s.heap[1:]
+				s.nextSeq++
+				heapBytes -= int64(len(p.payload))
+				merged = p.payload
+			}
+			if !s.deliver(merged) {
+				return
 			}
 		}
 	}
