@@ -30,10 +30,10 @@ import (
 // tunnel at 91 ms RTT (~160 KB/s per tunnel ceiling), bbrNotApplied 8352 with
 // bbrApplied 0, 920-byte XHTTP upload POSTs, origin pool off 23% of the time.
 //
-//  - The kernel is tuned by the program itself (tuning_linux.go sysctlTune):
-//    BBR, fq, tcp_slow_start_after_idle=0, real buffer maxima. cwnd collapsing
-//    to 10 after every idle gap is what made small objects arrive in visible
-//    14 KB steps.
+//  - The kernel is tuned by the program itself (tuning_linux.go sysctlTune),
+//    retried and reported. Where the container forbids it, monitor()'s warm
+//    trickle keeps every tunnel socket out of idle so cwnd never collapses to
+//    10 packets between page loads - the actual cause of stepped image loads.
 //  - h2c with 64 MiB connection / 16 MiB stream receive windows
 //    (http2_tuning.go): one connection carries every phone-facing XHTTP
 //    session, so 1 MiB defaults made downloads starve uploads.
@@ -42,38 +42,27 @@ import (
 //  - maxStreams 192 -> 256 (Worker in sync); readyTimeout 9 s -> 6 s so a bad
 //    dial fails fast instead of hanging.
 //  - Per-stream window 2 MB -> 4 MB; non-bp credit batches 4-64 KB ->
-//    16-128 KB; tunnel TCP_NOTSENT_LOWAT 96 KB -> 64 KB (it was above a 14 KB
-//    cwnd and barely engaged).
-//  - /health reports xhttpPostBytesPerPost so upload coalescing is verifiable.
+//    16-128 KB; tunnel TCP_NOTSENT_LOWAT 96 KB -> 64 KB.
+//  - /health reports xhttpPostBytesPerPost and the live congestion control.
 //
-// Revision 10 - throughput repair:
-//  - Tunnel scoring penalties for RTT/retransmits are tie-breakers again
-//    (max ~20 total, was up to 90): at r9 weights one "best" tunnel could
-//    absorb dozens of streams before its stream-count score caught up.
-//  - Accepted connections get TCP_NOTSENT_LOWAT=32KB (was a copy-pasted
-//    256KB from tunnel tuning).
+// Revision 10 - throughput repair: tunnel scoring penalties are tie-breakers
+// again (max ~20); accepted connections get TCP_NOTSENT_LOWAT=32KB.
 //
-// Revision 9 - adaptive tunnel: credit batching follows measured tunnel rate;
-// upload chunk size follows measured retransmits/RTT; tunnel scoring includes
-// propagation RTT and retransmit rate. See creditBatchFor / uploadChunkFor /
-// tunnel.score.
+// Revision 9 - adaptive tunnel: credit batching from measured rate, upload
+// chunk from measured retransmits/RTT, path quality in tunnel scoring.
 //
-// Revision 8 - XHTTP (packet-up) public endpoint (xhttp.go): a long download
-// GET plus sequenced upload POSTs, paired by session id and resequenced here
-// exactly like Xray's own hub does, on its own path. The tunnel protocol is v6:
-// OPEN carries one byte (1 = WS origin, 2 = XHTTP origin).
+// Revision 8 - XHTTP (packet-up) public endpoint (xhttp.go); protocol v6 OPEN
+// carries a transport byte.
 //
-// Revision 7 - the credit window is the bandwidth-delay product instead of
-// 0.3 s of throughput (which could never grow on a >300 ms path); priority
-// writes; Linux socket tuning; per-tunnel RTT/jitter/kernel statistics; path
-// doctor.
+// Revision 7 - credit window is the bandwidth-delay product; priority writes;
+// Linux socket tuning; per-tunnel RTT/jitter/kernel statistics; path doctor.
 //
 // Revision 6 - tunnel health pings and suspect tunnels; upload flow control
 // with Worker-returned credit; WORKER_START_URL kicking; recentEvents history.
 //
-// Revision 5 - per-stream download queue in RAM then disk so a slow user can
-// no longer trigger a kill; credit returned on receive unless the Worker uses
-// real backpressure; long write timeouts; new streams avoid bulk tunnels.
+// Revision 5 - download queue in RAM then disk so a slow user cannot trigger a
+// kill; credit returned on receive unless the Worker uses real backpressure;
+// long write timeouts; new streams avoid bulk tunnels.
 
 const (
 	tunnelSecret = "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49"
@@ -149,6 +138,11 @@ const (
 	upMaxWindow = maxWindow
 
 	monitorEvery = 200 * time.Millisecond
+
+	// Warm trickle: a no-op frame this often on an otherwise idle tunnel keeps
+	// the socket active so the kernel does not collapse cwnd to the initial
+	// window (see monitor).
+	warmEvery = 120 * time.Millisecond
 
 	// Interactive traffic first: a stream that is still loading (young) makes
 	// the bulk streams on the same tunnel wait for credit, for at most maxDefer.
@@ -757,6 +751,7 @@ type tunnel struct {
 
 	// Health, measured by monitor().
 	lastRx   atomic.Int64 // unix nanos of the last frame from the Worker
+	lastTx   atomic.Int64 // unix nanos of the last frame written to the Worker
 	pingSent atomic.Int64
 	rttNs    atomic.Int64 // smoothed ping round trip
 	rttMinNs atomic.Int64 // lowest ping round trip in the last 2 minutes (propagation)
@@ -861,8 +856,7 @@ func (t *tunnel) score(now time.Time) int {
 
 	// Path quality (live measurements): steer new streams away from a tunnel
 	// whose propagation RTT or retransmit rate has degraded. Tie-breakers
-	// only (max ~20 total): at r9 weights the least-penalized tunnel absorbed
-	// dozens of streams before its stream count could compete.
+	// only (max ~20 total).
 	if ms := t.rttMinNs.Load(); ms > 0 {
 		penalty := int(ms/int64(time.Millisecond)) / 100
 
@@ -1267,6 +1261,7 @@ func (t *tunnel) writeP(high bool, kind byte, id uint32, payload []byte) error {
 	}
 
 	t.framesOut.Add(1)
+	t.lastTx.Store(time.Now().UnixNano())
 	return nil
 }
 
@@ -1447,8 +1442,7 @@ func (t *tunnel) addCredit(s *stream, n int) {
 	// credit is returned the moment bytes are delivered to the user, so
 	// grant it immediately. Waiting for a threshold/tick here quantized
 	// the credit cycle by up to 100 ms and showed up directly as jitter
-	// (~60 ms) on XHTTP downloads. One small WINDOW frame per delivered
-	// batch is the price; batches are already coalesced by the writer.
+	// (~60 ms) on XHTTP downloads.
 	if s.bp.Load() {
 		if s.creditQueued.CompareAndSwap(false, true) {
 			t.cmu.Lock()
@@ -1501,9 +1495,7 @@ func (t *tunnel) sampleRate(now time.Time) {
 }
 
 // creditBatchFor is the adaptive non-bp credit grant batch: about 10 ms of
-// what the tunnel currently carries, clamped to [16 KB, 128 KB]. On a slow or
-// lossy path grants stay frequent (low quantization jitter); on a fast clean
-// path they coalesce. bp streams bypass this (immediate credit).
+// what the tunnel currently carries, clamped to [16 KB, 128 KB].
 func creditBatchFor(rate float64) int64 {
 	if rate <= 0 {
 		return creditThreshold
@@ -1540,9 +1532,7 @@ func uploadChunkFor(retransPerMin float64, rttMin time.Duration) int64 {
 
 // windowFor is how many bytes one stream may have in flight on a tunnel: what
 // the tunnel carries during 1.25 propagation round trips plus 100 ms,
-// shared by the bulk streams on it. It has to cover the bandwidth-delay
-// product or the stream cannot reach the tunnel's speed, and it must not be
-// much more or everybody else queues behind it.
+// shared by the bulk streams on it.
 func windowFor(rate float64, rttMin time.Duration, bulk int) int64 {
 	if bulk < 1 {
 		bulk = 1
@@ -2059,11 +2049,19 @@ func (t *tunnel) sampleAck(now time.Time) {
 	t.upLimit.Store(windowFor(t.ackRate, time.Duration(t.rttMinNs.Load()), bulk))
 }
 
-// monitor pings the Worker, measures the tunnel and closes it when it has been
-// silent for too long.
+// monitor pings the Worker, keeps the socket warm, measures the tunnel and
+// closes it when it has been silent for too long.
 func (t *tunnel) monitor() {
 	ticker := time.NewTicker(monitorEvery)
 	defer ticker.Stop()
+
+	// Keeps every tunnel socket out of idle. The kernel collapses cwnd to 10
+	// packets after ~200 ms of silence when slow_start_after_idle is on, and a
+	// phone never notices: the next page load just restarts from 14 KB in
+	// flight and arrives in visible steps. Only fires when nothing else went
+	// out, so a busy tunnel is untouched.
+	warm := time.NewTicker(warmEvery)
+	defer warm.Stop()
 
 	lastPing, lastTCP := time.Now(), time.Now()
 
@@ -2080,6 +2078,13 @@ func (t *tunnel) monitor() {
 		select {
 		case <-t.done:
 			return
+
+		case <-warm.C:
+			if time.Since(time.Unix(0, t.lastTx.Load())) >= warmEvery {
+				if err := t.write(framePing, 0, nil); err != nil {
+					return
+				}
+			}
 
 		case now := <-ticker.C:
 			t.sampleAck(now)
@@ -2339,8 +2344,7 @@ func requireWS(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // handleTunnelPath: a WebSocket upgrade is the Worker's tunnel; a plain GET
-// (a browser) is answered with /health, if ?key= is right. This path is known
-// to reach this program, unlike other paths that a reverse proxy may filter.
+// (a browser) is answered with /health, if ?key= is right.
 func (a *application) handleTunnelPath(w http.ResponseWriter, r *http.Request) {
 	if websocket.IsWebSocketUpgrade(r) {
 		a.authorized(a.handleTunnel, false)(w, r)
@@ -2631,6 +2635,7 @@ func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
 			"downloadWindowKB":  t.windowLimit(time.Now()) >> 10,
 			"tcp":               tcpMap,
 			"silentForMs":       time.Since(time.Unix(0, t.lastRx.Load())).Milliseconds(),
+			"idleOutMs":         time.Since(time.Unix(0, t.lastTx.Load())).Milliseconds(),
 			"suspect":           t.suspect(time.Now()),
 			"uploadWindowKB":    t.upLimit.Load() >> 10,
 			"adaptiveChunkKB":   t.uploadChunk() >> 10,
@@ -2699,9 +2704,11 @@ func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"creditDeferrals":     a.creditDeferrals.Load(),
 		"pathRecycles":        a.pathRecycles.Load(),
 		"socketTuning": map[string]any{
-			"bbrApplied":    a.tuneBBR.Load(),
-			"bbrNotApplied": a.tuneNoBBR.Load(),
-			"note":          "bbrNotApplied > 0: run 'modprobe tcp_bbr' (and see tuning_linux.go); the relay then uses it for tunnels and phone sockets",
+			"bbrApplied":         a.tuneBBR.Load(),
+			"bbrNotApplied":      a.tuneNoBBR.Load(),
+			"congestionControl":  sysctlValue(ccPath),
+			"slowStartAfterIdle": sysctlValue(ssaiPath),
+			"note":               "congestionControl 'bbr' = full fix; otherwise the warm trickle keeps cwnd from collapsing",
 		},
 		"domestic": map[string]any{
 			"note":               "kernel TCP statistics of phone connections when they closed",
@@ -2733,8 +2740,7 @@ func (a *application) handler() http.Handler {
 	case xhttpPath != "" && xhttpPath == wsPath:
 		// Same base path for both transports: dispatch by request shape
 		// (a WebSocket upgrade on the exact path is WS, everything else
-		// under it is XHTTP packet-up). Works, but separate paths are
-		// cleaner and let the two be moved independently.
+		// under it is XHTTP packet-up).
 		mux.HandleFunc(wsPath, a.handlePublicOrXHTTP)
 		mux.HandleFunc(wsPath+"/", a.handleXHTTP)
 	case xhttpPath != "":
