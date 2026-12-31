@@ -155,7 +155,7 @@ const (
 	userReadTimeout = 10 * time.Minute
 
 	// Upload credit window (bytes in flight to the Worker per stream).
-	upMinWindow = minWindow
+	upMinWindow = 64 * 1024 // r14: was 512K floor; slow drain = seconds of queue
 	upMaxWindow = 4 * 1024 * 1024
 
 	monitorEvery = 200 * time.Millisecond
@@ -888,10 +888,10 @@ func (t *tunnel) score(now time.Time) int {
 		// A tunnel saturating on upload looks empty to a download-only
 		// score and attracts the small streams that then queue behind it.
 		if s.upSent.Load() > 256*1024 && s.upAt.Load() > upCutoff {
-			score += 8
+			score += 20 // r14: keep interactive off upload-busy tunnels
 		}
 		ram, disk := s.queuedBytes()
-		queued += ram + disk
+		queued += ram + disk + s.upInflight.Load() // r14: upload queue counts too
 	}
 	if q := int(queued / (256 * 1024)); q > 0 {
 		if q > 16 {
@@ -2086,6 +2086,24 @@ func (a *application) pathDoctor(now time.Time) {
 	if worst == nil {
 		return
 	}
+	// r14: p50 inflates under bulk load (Node event loop + queueing);
+	// draining a tunnel mid-upload is a false positive. Only drain a
+	// tunnel that is slow while NOT carrying recent bulk upload.
+	{
+		cutoff := now.Add(-10 * time.Second).UnixNano()
+		worst.mu.Lock()
+		busy := false
+		for _, st := range worst.streams {
+			if st.upSent.Load() > 256*1024 && st.upAt.Load() > cutoff {
+				busy = true
+				break
+			}
+		}
+		worst.mu.Unlock()
+		if busy {
+			return
+		}
+	}
 
 	a.lastRecycle = now
 	a.pathRecycles.Add(1)
@@ -2131,7 +2149,15 @@ func (t *tunnel) sampleAck(now time.Time) {
 	}
 	t.mu.Unlock()
 
-	t.upLimit.Store(min64(windowFor(t.ackRate, time.Duration(t.rttNs.Load()), bulk), upMaxWindow))
+	lim := windowFor(t.ackRate, time.Duration(t.rttNs.Load()), bulk)
+	if lim < upMinWindow {
+		lim = upMinWindow
+	}
+	// windowFor floors at minWindow (download); allow upload below it:
+	if raw := int64(t.ackRate * (1.25*time.Duration(t.rttNs.Load()).Seconds() + 0.02)); bulk > 0 && raw/int64(bulk) >= upMinWindow && raw/int64(bulk) < lim {
+		lim = raw / int64(bulk)
+	}
+	t.upLimit.Store(min64(lim, upMaxWindow))
 }
 
 // monitor pings the Worker, keeps the socket warm, measures the tunnel and
