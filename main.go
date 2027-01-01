@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
@@ -26,6 +27,55 @@ import (
 	"golang.org/x/net/http2/h2c"
 )
 
+// Revision 15-final - resume + discipline (protocol v8, deploy Go and
+// Node module TOGETHER in one sitting; health version stays 2r15).
+// Clean-room ideas (no copied code): stream resume across tunnel death
+// (per-stream byte offsets, cumulative ACK, bounded replay ring,
+// RESUME exchange on migration, dedup/reorder at the receiver),
+// pathDoctor load-feel scoring, link penalty/failback, stall guard.
+// r15 strengths kept: ctrl-first never-paced scheduler (Node), credit
+// windows/autotune, pathDoctor bulk guard, adaptive slicing/batching.
+// No camouflage changes.
+// v8 wire: OPEN = transport u8 + epoch u64 (Go incarnation);
+// DATA = offset u64 + bytes; ACK(9) = contiguous received offset u64;
+// RESUME(10) = epoch u64 | recvContig u64 | gen u32 | flags u8 |
+// transport u8. Replay ring caps: 2 MiB/stream, 32 MiB global (Go).
+// Credit resets on resume (lost WINDOW frames); replay is
+// credit-exempt but ring-bounded. Closed streams never resurrect:
+// unknown/epoch-mismatch RESUME is answered with CLOSE.
+//
+// Revision 15 - performance (protocol v7 unchanged, deploy in any order).
+// NL topology (~90 ms idle RTT, 8 tunnels, stream-up daily):
+//  - Adaptive upload chunk 32 KiB -> up to 128 KiB, only when the path is
+//    clean (low retransmits, RTT near propagation floor, ack rate high)
+//    AND the tunnel is not carrying interactive/young streams; 8/16/32 KiB
+//    under loss, queueing or mixed load. Fewer frames and lock holds/byte.
+//  - Download credit: min window 512 -> 256 KiB (~23 Mbit/s floor at
+//    90 ms; autotune grows past it), windows sized from propagation RTT
+//    (rttMin) not queue-inflated smoothed RTT, growth 2x delivered per
+//    grant, credit batch 25 ms/256 KiB cap -> 40 ms/512 KiB cap and the
+//    batch threshold/tail-flush actually honour it (WINDOW frame rate
+//    capped ~40/s/stream instead of ~200/s from the 5 ms tail flush).
+//    initialWindow stays 1 MiB: it is the peer's initial grant, so Go's
+//    accounting must match it in any deploy order; the floor and growth
+//    changes are where the queue actually was. Upload gate starts at
+//    512 KiB (Go-side only) and autotunes from ack rate x 1.5 prop-RTT.
+//  - Warm trickle 120 -> 400 ms (~67 -> ~20 pkt/s idle across 8 tunnels
+//    into the Node module); app ping stays 3 s. pathDoctor: drain only
+//    when p50 > max(150 ms, best + max(50 ms, best/2)); bulk guard kept
+//    and extended to bulk download.
+//  - Placement: finer queue-byte scoring (both directions), mixed
+//    bulk-up+bulk-down tunnels penalised extra, so new interactive
+//    streams avoid saturated tunnels (bulk streams are never migrated).
+//  - Write path: credit grants batched under one prioLock hold (frames
+//    stay separate WS messages - wire format unchanged), write deadline
+//    refreshed at most 1/s, shared OPEN payloads (no per-stream alloc),
+//    pooled upload read buffers for the XHTTP pump.
+//  - TCP: explicit NoDelay/keepalive/read+write buffers via *net.TCPConn
+//    on tunnel (1 MiB) and user (256 KiB) sockets, on top of tuneTCP.
+//  - Health: version 2r15, frames/s, bytes/frame in+out, per-tunnel
+//    queue bytes, exact chunk size.
+//
 // Revision 12 - latency/upload repair (protocol v7, deploy with Worker r12).
 // From live /health + code audit:
 //  - Ping/pong now carry an 8-byte timestamp echo. Before, warm-trickle pings
@@ -85,7 +135,7 @@ import (
 // long write timeouts; new streams avoid bulk tunnels.
 
 const (
-	tunnelSecret = "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49"
+	tunnelSecret = "544d3ce2e42b1b885f232e6ddcd52e785507c282bfb0394b6fa6f25158ab8c49" // r15-final: paste same secret as module, or set TUNNEL_SECRET env
 
 	tunnelPath = "/__current/location"
 
@@ -105,7 +155,12 @@ const (
 	framePong   byte = 5
 	frameWindow byte = 6 // payload = uint32 credit (bytes). Go -> Worker: download credit. Worker -> Go: upload credit.
 	frameReady  byte = 7
-	frameFlags  byte = 8 // Worker -> Go: payload = 1 byte of flags
+	frameFlags  byte = 8  // Worker -> Go: payload = 1 byte of flags
+	frameAck    byte = 9  // v8: payload = u64 contiguous received offset
+	frameResume byte = 10 // v8: epoch|recvContig|gen|flags|transport (22B)
+
+	resumeFlagAck   byte = 1
+	resumeFlagReady byte = 2
 
 	flagBackpressure byte = 1 // Worker really stops reading the origin when out of credit
 
@@ -117,9 +172,17 @@ const (
 
 	// Flow control. The Worker starts every stream with initialWindow bytes of
 	// credit; sustained downloads are granted extra credit up to maxWindow.
+	// initialWindow is the peer's initial per-stream grant: Go's window
+	// accounting must start at the same value or every later grant is
+	// offset by the difference (protocol v7, any deploy order). At
+	// ~90 ms RTT 512 KiB would cover ~45 Mbit/s of BDP, but lowering
+	// only this side would not lower the peer's grant - it would just
+	// mis-account it. The retune is in minWindow/growth instead.
 	initialWindow = 1 * 1024 * 1024
-	minWindow     = 512 * 1024
-	maxWindow     = 8 * 1024 * 1024
+	// r15: 256 KiB floor = ~23 Mbit/s per stream at 90 ms before
+	// autotune; half the standing queue of the old 512 KiB floor.
+	minWindow = 256 * 1024
+	maxWindow = 8 * 1024 * 1024
 	// Bytes of pending credit before a WINDOW frame is sent (non-bp streams).
 	// bp streams (XHTTP, raw-socket WS) bypass this and are credited
 	// immediately on delivery (see addCredit).
@@ -133,9 +196,18 @@ const (
 	// Keep in sync with the Worker's MAX_PENDING_BYTES.
 	maxPreReadyBytes = 512 * 1024
 
-	// Uploads larger than this are split so one heavy stream cannot hold the
-	// shared tunnel write lock for long.
-	maxUploadChunk = 32 * 1024
+	// Uploads larger than the tunnel's current adaptive chunk are split
+	// so one heavy stream cannot hold the shared tunnel write lock for
+	// long. r15: the cap is 128 KiB, reached only on a clean, fast,
+	// non-interactive tunnel (uploadChunkForPath + uploadChunk); the
+	// mixed-load cap stays at mixedUploadChunk.
+	maxUploadChunk   = 128 * 1024
+	mixedUploadChunk = 32 * 1024
+
+	// Read buffer the XHTTP stream-up pump should use (xhttp.go adopts
+	// getUploadBuf; until then its 32 KiB buffer caps stream-up reads
+	// and the larger chunk only helps WS/coalesced deliveries).
+	streamUpReadBufSize = 128 * 1024
 
 	// Messages read back from the disk queue are at most this large.
 	spillReadSize = 256 * 1024
@@ -143,7 +215,9 @@ const (
 	// Queued in-memory download messages are merged into one WebSocket
 	// message up to this many bytes (cfg.batchBytes, MAX_BATCH_KB). Only data
 	// that is already queued is merged, so live traffic is not delayed.
-	defaultBatchBytes = 128 * 1024
+	// r15: 256 KiB; only already-queued data is merged, so this adds
+	// no latency, just fewer/larger writes to the user socket.
+	defaultBatchBytes = 256 * 1024
 
 	readyTimeout   = 6 * time.Second
 	tunnelWaitTime = 3 * time.Second
@@ -157,13 +231,23 @@ const (
 	// Upload credit window (bytes in flight to the Worker per stream).
 	upMinWindow = 64 * 1024 // r14: was 512K floor; slow drain = seconds of queue
 	upMaxWindow = 4 * 1024 * 1024
+	// r15: Go-side upload gate at stream start (not a wire value, so
+	// any deploy order): 512 KiB ~ 45 Mbit/s of BDP at 90 ms, half the
+	// old 1 MiB standing queue; sampleAck autotunes from there.
+	upInitialWindow = 512 * 1024
 
 	monitorEvery = 200 * time.Millisecond
 
 	// Warm trickle: a no-op frame this often on an otherwise idle tunnel keeps
 	// the socket active so the kernel does not collapse cwnd to the initial
 	// window (see monitor).
-	warmEvery = 120 * time.Millisecond
+	// r15: 400 ms. 120 ms x 8 tunnels was ~67 idle pkt/s waking the
+	// Node module's event loop; 400 ms is ~20 pkt/s and still far
+	// inside every idle/RTO horizon. Trade-off: if slow_start_after_idle
+	// could not be disabled on this host, cwnd may dip between trickles
+	// on a fully idle tunnel - the first burst then reopens it, which
+	// the audit judged cheaper than the constant wakeups.
+	warmEvery = 400 * time.Millisecond
 
 	// Interactive traffic first: a stream that is still loading (young) makes
 	// the bulk streams on the same tunnel wait for credit, for at most maxDefer.
@@ -219,6 +303,13 @@ type config struct {
 	publicXHTTPPath string // "" = XHTTP endpoint disabled
 
 	batchBytes int64 // download coalescing limit (MAX_BATCH_KB)
+
+	// r15-final resume/stall bounds (env-tunable for tests).
+	resumeWindow    time.Duration
+	stallTimeout    time.Duration
+	stallBacklog    int64
+	replayStreamCap int64
+	replayGlobalCap int64
 }
 
 var cfg = config{
@@ -235,6 +326,11 @@ var cfg = config{
 	deadAfter:          30 * time.Second,
 	pingOverdue:        3 * time.Second,
 	upStallTimeout:     30 * time.Second, // of zero credit progress (waitUpload)
+	resumeWindow:       60 * time.Second,
+	stallTimeout:       30 * time.Second,
+	stallBacklog:       64 * 1024,
+	replayStreamCap:    2 * 1024 * 1024,
+	replayGlobalCap:    32 * 1024 * 1024,
 }
 
 var errClosed = errors.New("tunnel or stream closed")
@@ -247,8 +343,8 @@ var tunnelUpgrader = websocket.Upgrader{
 }
 
 var userUpgrader = websocket.Upgrader{
-	ReadBufferSize:   64 * 1024,
-	WriteBufferSize:  64 * 1024,
+	ReadBufferSize:   128 * 1024,
+	WriteBufferSize:  128 * 1024,
 	HandshakeTimeout: 10 * time.Second,
 	CheckOrigin:      func(_ *http.Request) bool { return true },
 }
@@ -264,7 +360,7 @@ func decodeFrame(data []byte) (byte, uint32, []byte, bool) {
 	id := binary.BigEndian.Uint32(data[1:5])
 
 	switch kind {
-	case frameOpen, frameData, frameClose, frameReady, frameFlags, frameWindow:
+	case frameOpen, frameData, frameClose, frameReady, frameFlags, frameWindow, frameAck, frameResume:
 		if id == 0 {
 			return 0, 0, nil, false
 		}
@@ -277,9 +373,12 @@ func decodeFrame(data []byte) (byte, uint32, []byte, bool) {
 	}
 
 	switch kind {
-	case frameData:
-	case frameOpen:
-		if len(data) > 10 { // v6: optional 1-byte transport kind
+	case frameData: // v8: u64 offset prefix
+		if len(data) < 17 {
+			return 0, 0, nil, false
+		}
+	case frameOpen: // v8: transport u8 + epoch u64
+		if len(data) != 18 {
 			return 0, 0, nil, false
 		}
 	case frameFlags:
@@ -288,6 +387,14 @@ func decodeFrame(data []byte) (byte, uint32, []byte, bool) {
 		}
 	case frameWindow:
 		if len(data) != 13 {
+			return 0, 0, nil, false
+		}
+	case frameAck:
+		if len(data) != 17 {
+			return 0, 0, nil, false
+		}
+	case frameResume:
+		if len(data) != 31 {
 			return 0, 0, nil, false
 		}
 	case framePing, framePong:
@@ -567,8 +674,9 @@ type stream struct {
 	closing  bool // origin/tunnel finished: flush the queue, then close
 	dead     bool // aborted: everything queued was discarded
 
-	window        int64        // credit window (creditLoop only)
+	window        atomic.Int64 // credit window (creditLoop + resume reset)
 	creditPending atomic.Int64 // delivered/received bytes not yet credited
+	lastGrantAt   atomic.Int64 // unix nanos of last WINDOW grant (tail-flush pacing)
 	creditQueued  atomic.Bool  // stream is already in the creditLoop ready list
 	bp            atomic.Bool  // Worker honours credit with real backpressure
 	remoteClosed  atomic.Bool
@@ -584,6 +692,51 @@ type stream struct {
 
 	readyOnce sync.Once
 	stopOnce  sync.Once
+
+	// r15-final resume state. tmu guards cur/orphan/resumeGen and both
+	// replay rings + reorder map.
+	tmu          sync.Mutex
+	cur          *tunnel // current tunnel; nil while orphaned
+	orphanSince  time.Time
+	resuming     bool
+	resumeGen    uint32
+	resumeSentAt time.Time
+	closedFlag   atomic.Bool // fully closed: never resumable
+
+	upRing      []ringChunk // upload replay ring (Go -> Node)
+	upRingHead  int
+	upRingBytes int64
+	upNextOff   int64
+	upAcked     int64
+
+	downExpected     int64 // contiguous download offset received
+	downReorder      map[int64][]byte
+	downReorderBytes int64
+	downAckSent      int64
+	downAckDirtyAt   time.Time
+
+	lastDeliverAt  atomic.Int64 // unix nanos of last delivery to user
+	deliveredTotal atomic.Int64
+	queueSince     atomic.Int64 // unix nanos download queue became non-empty
+}
+
+// ringChunk is one sent-but-unacked upload chunk retained for replay.
+type ringChunk struct {
+	off  int64
+	data []byte
+	sent bool // written to some tunnel at least once
+}
+
+func (s *stream) curTunnel() *tunnel {
+	s.tmu.Lock()
+	defer s.tmu.Unlock()
+	return s.cur
+}
+
+func (s *stream) isOrphan() bool {
+	s.tmu.Lock()
+	defer s.tmu.Unlock()
+	return s.cur == nil && !s.closedFlag.Load() && !s.remoteClosed.Load()
 }
 
 func (s *stream) wake() {
@@ -837,7 +990,16 @@ type tunnel struct {
 
 	framesIn      atomic.Uint64
 	framesOut     atomic.Uint64
+	txBytes       atomic.Int64 // frame bytes written (health bytes/frame)
 	unknownCloses atomic.Uint64
+
+	// Frame-rate sampling (monitor only, except the atomics).
+	fpsPrevIn, fpsPrevOut uint64
+	fpsPrevAt             time.Time
+	framesInPerSecMilli   atomic.Int64
+	framesOutPerSecMilli  atomic.Int64
+
+	writeDeadlineAt atomic.Int64 // unix nanos; refreshed at most 1/s
 }
 
 // suspect: nothing has been heard from the Worker for a while (it answers our
@@ -866,6 +1028,83 @@ func (t *tunnel) load() int {
 	return len(t.streams)
 }
 
+// queueBytes is the tunnel's total queued/inflight bytes both directions
+// (health + diagnostics; score() computes the same inline under its lock).
+func (t *tunnel) queueBytes() int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	var n int64
+	for _, s := range t.streams {
+		ram, disk := s.queuedBytes()
+		n += ram + disk + s.upInflight.Load() + s.creditPending.Load()
+	}
+	return n
+}
+
+// propRTT is the propagation round trip for window sizing: the recent
+// minimum (a ping queued behind bulk data is slower, never faster), so
+// windows do not grow on queue-inflated samples and feed the queue.
+// Falls back to the smoothed RTT before any minimum is measured.
+func (t *tunnel) propRTT() time.Duration {
+	if m := t.rttMinNs.Load(); m > 0 {
+		return time.Duration(m)
+	}
+	return time.Duration(t.rttNs.Load())
+}
+
+// loadFeelMs scores a tunnel by felt page-load (ms, lower is better):
+// smoothed RTT + inflation over the propagation floor + queue-drain
+// wait. Clean-room adaptation of the doctor-ranking idea; mirrored in
+// the Node module health.
+func loadFeelMs(rttSmooth, rttMin time.Duration, queueBytes int64, rateBps float64) int64 {
+	smooth := rttSmooth.Milliseconds()
+	floor := rttMin.Milliseconds()
+	if smooth == 0 {
+		smooth = floor
+	}
+	if floor == 0 {
+		floor = smooth
+	}
+	inflation := smooth - floor
+	if inflation < 0 {
+		inflation = 0
+	}
+	if rateBps < 256*1024 {
+		rateBps = 256 * 1024
+	}
+	queueWait := int64(float64(queueBytes) / rateBps * 1000)
+	if queueWait > 2000 {
+		queueWait = 2000
+	}
+	return smooth + inflation + queueWait
+}
+
+// doctorShouldDrain: drain only on p50 evidence far outside the fleet
+// norm AND load-feel far worse than the best tunnel, and never when
+// recent bulk explains the queueing (r14/r15 bulk guard, kept).
+func doctorShouldDrain(p50, best, feel, bestFeel int64, bulkRecent bool) bool {
+	if bulkRecent {
+		return false
+	}
+	delta := best / 2
+	if delta < 50 {
+		delta = 50
+	}
+	threshold := best + delta
+	if threshold < 150 {
+		threshold = 150
+	}
+	if p50 <= threshold {
+		return false
+	}
+	feelDelta := bestFeel / 2
+	if feelDelta < 100 {
+		feelDelta = 100
+	}
+	return feel > bestFeel+feelDelta
+}
+
 // score ranks tunnels for new streams: lower is better. Tunnels carrying bulk
 // downloads count heavily, so small requests do not queue behind them.
 func (t *tunnel) score(now time.Time) int {
@@ -881,21 +1120,32 @@ func (t *tunnel) score(now time.Time) int {
 
 	upCutoff := now.Add(-time.Second).UnixNano()
 	var queued int64
+	bulkUp, bulkDown := false, false
 	for _, s := range t.streams {
 		if s.recvTotal.Load() > bulkBytes && s.recvAt.Load() > cutoff {
-			score += 8
+			score += 12 // r15: was 8; download saturation queues new streams too
+			bulkDown = true
 		}
 		// A tunnel saturating on upload looks empty to a download-only
 		// score and attracts the small streams that then queue behind it.
 		if s.upSent.Load() > 256*1024 && s.upAt.Load() > upCutoff {
 			score += 20 // r14: keep interactive off upload-busy tunnels
+			bulkUp = true
 		}
 		ram, disk := s.queuedBytes()
-		queued += ram + disk + s.upInflight.Load() // r14: upload queue counts too
+		// Both directions: download queue + upload inflight + credit
+		// already earned but not yet granted (about to become download).
+		queued += ram + disk + s.upInflight.Load() + s.creditPending.Load()
 	}
-	if q := int(queued / (256 * 1024)); q > 0 {
-		if q > 16 {
-			q = 16
+	// r15 separation: a tunnel saturated in both directions is the worst
+	// home for a new interactive stream; bulk streams stay pinned where
+	// they are (no migration exists), new streams route around them.
+	if bulkUp && bulkDown {
+		score += 10
+	}
+	if q := int(queued / (128 * 1024)); q > 0 {
+		if q > 24 {
+			q = 24
 		}
 		score += q
 	}
@@ -910,6 +1160,21 @@ func (t *tunnel) score(now time.Time) int {
 		}
 
 		score += penalty
+	}
+
+	// r15-final load-feel: queue wait + RTT inflation deprioritise a
+	// tunnel that feels slow even when raw RTT looks acceptable.
+	feel := loadFeelMs(time.Duration(t.rttNs.Load()), time.Duration(t.rttMinNs.Load()), queued, t.rate)
+	if pen := int(feel / 50); pen > 0 {
+		if pen > 16 {
+			pen = 16
+		}
+		score += pen
+	}
+	// Link discipline: a recently flapping slot is deprioritised until
+	// its penalty expires (failback is automatic after that).
+	if until := t.app.slotPenaltyUntil[t.slot].Load(); until > now.UnixNano() {
+		score += 8
 	}
 
 	if r := t.retransRateMilli.Load(); r > 0 {
@@ -998,6 +1263,22 @@ type application struct {
 	mu      sync.RWMutex
 	tunnels [maxTunnelSlots]*tunnel
 
+	epoch uint64 // Go incarnation id, carried in OPEN/RESUME (v8)
+
+	smu     sync.Mutex
+	streams map[uint32]*stream // all live streams incl. orphans
+
+	replayHeld     atomic.Int64
+	resumes        atomic.Uint64
+	replayBytes    atomic.Uint64
+	resumeFailures atomic.Uint64
+	stallCuts      atomic.Uint64
+	ackFrames      atomic.Uint64
+	dedupBytes     atomic.Uint64
+
+	slotFlaps        [maxTunnelSlots]atomic.Int64
+	slotPenaltyUntil [maxTunnelSlots]atomic.Int64
+
 	addMu  sync.Mutex // serialises stream creation (global stream cap)
 	rr     atomic.Uint32
 	nextID atomic.Uint32
@@ -1043,7 +1324,14 @@ type application struct {
 }
 
 func newApplication(secret string) *application {
-	a := &application{secret: secret, started: time.Now(), cfg: cfg}
+	a := &application{secret: secret, started: time.Now(), cfg: cfg, streams: make(map[uint32]*stream)}
+	var eb [8]byte
+	if _, err := cryptorand.Read(eb[:]); err == nil {
+		a.epoch = binary.BigEndian.Uint64(eb[:])
+	} else {
+		a.epoch = uint64(time.Now().UnixNano())
+	}
+	go a.resumeLoop()
 
 	if a.cfg.spillMax > 0 {
 		m, err := newSpillManager(a.cfg.spillDir, a.cfg.spillMax, a.cfg.spillSeg)
@@ -1122,16 +1410,30 @@ func (a *application) pickTunnelExcluding(exclude map[int]bool) *tunnel {
 }
 
 func (a *application) totalStreams() int {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+	a.smu.Lock()
+	defer a.smu.Unlock()
+	return len(a.streams)
+}
 
-	n := 0
-	for _, t := range a.tunnels {
-		if t != nil {
-			n += t.load()
-		}
+func (a *application) lookupStream(id uint32) *stream {
+	a.smu.Lock()
+	defer a.smu.Unlock()
+	return a.streams[id]
+}
+
+func (a *application) unregisterStream(s *stream) {
+	a.smu.Lock()
+	if a.streams[s.id] == s {
+		delete(a.streams, s.id)
 	}
-	return n
+	a.smu.Unlock()
+	if t := s.curTunnel(); t != nil {
+		t.mu.Lock()
+		if t.streams[s.id] == s {
+			delete(t.streams, s.id)
+		}
+		t.mu.Unlock()
+	}
 }
 
 // newStream picks a tunnel and registers a stream on it, enforcing the global
@@ -1204,12 +1506,63 @@ func (t *tunnel) shutdown() {
 		t.streams = make(map[uint32]*stream)
 		t.mu.Unlock()
 
-		// Only streams of this tunnel. Data already received is still
-		// delivered to the user before their socket is closed.
-		for _, s := range all {
-			t.drainStream(s)
+		// Link discipline: a slot dying young earns an exponential
+		// placement penalty; a long-lived slot resets it (failback).
+		if age := time.Since(t.since); age >= 30*time.Second {
+			a.slotFlaps[t.slot].Store(0)
+			a.slotPenaltyUntil[t.slot].Store(0)
+		} else if age < 15*time.Second {
+			flaps := a.slotFlaps[t.slot].Add(1)
+			penalty := 3 * time.Second << min64(flaps-1, 4) // 3s..48s cap-ish
+			if penalty > 60*time.Second {
+				penalty = 60 * time.Second
+			}
+			a.slotPenaltyUntil[t.slot].Store(time.Now().Add(penalty).UnixNano())
 		}
+
+		// r15-final resume: live streams are orphaned and migrated to
+		// a healthy tunnel by resumeLoop, not drained/closed. Only
+		// already-closing streams drain as before.
+		now := time.Now()
+		for _, s := range all {
+			s.tmu.Lock()
+			if s.cur == t {
+				s.cur = nil
+			}
+			s.resuming = false
+			orphan := !s.closedFlag.Load() && !s.remoteClosed.Load()
+			if orphan && s.orphanSince.IsZero() {
+				s.orphanSince = now
+			}
+			s.tmu.Unlock()
+			if orphan {
+				select {
+				case s.upWake <- struct{}{}:
+				default:
+				}
+			} else {
+				t.drainStream(s)
+			}
+		}
+		// Migrate immediately; resumeLoop is the backstop, not the
+		// primary path (its 100ms tick would add pause to every resume).
+		go a.resumeOrphansNow()
 	})
+}
+
+// resumeOrphansNow migrates every currently-orphaned stream once.
+func (a *application) resumeOrphansNow() {
+	a.smu.Lock()
+	list := make([]*stream, 0, len(a.streams))
+	for _, s := range a.streams {
+		list = append(list, s)
+	}
+	a.smu.Unlock()
+	for _, s := range list {
+		if s.isOrphan() {
+			a.migrateStream(s)
+		}
+	}
 }
 
 // drainStream marks a stream (already removed from t.streams) as finished.
@@ -1315,6 +1668,9 @@ func (t *tunnel) write(kind byte, id uint32, payload []byte) error {
 // writeP sends one frame. The header and payload go straight into the
 // WebSocket writer, so there is no per-frame allocation or payload copy.
 func (t *tunnel) writeP(high bool, kind byte, id uint32, payload []byte) error {
+	if t.ws == nil {
+		return errClosed
+	}
 	t.wl.Lock(high, int64(len(payload))+9)
 
 	select {
@@ -1333,13 +1689,74 @@ func (t *tunnel) writeP(high bool, kind byte, id uint32, payload []byte) error {
 	}
 
 	t.framesOut.Add(1)
+	t.txBytes.Add(int64(len(payload)) + 9)
+	t.lastTx.Store(time.Now().UnixNano())
+	return nil
+}
+
+// frameSpec is one frame of a writeMany batch. Payload is borrowed.
+type frameSpec struct {
+	kind    byte
+	id      uint32
+	payload []byte
+}
+
+// writeMany sends several small frames under one prioLock hold. Each
+// frame stays its own WebSocket message (wire format unchanged - the
+// peer decodes one frame per message); what is saved is lock churn and
+// deadline syscalls when creditLoop grants many WINDOW frames at once.
+func (t *tunnel) writeMany(high bool, frames []frameSpec) error {
+	if len(frames) == 0 {
+		return nil
+	}
+	if len(frames) == 1 {
+		f := frames[0]
+		return t.writeP(high, f.kind, f.id, f.payload)
+	}
+
+	var total int64
+	for _, f := range frames {
+		total += int64(len(f.payload)) + 9
+	}
+
+	t.wl.Lock(high, total)
+
+	select {
+	case <-t.done:
+		t.wl.Unlock()
+		return errClosed
+	default:
+	}
+
+	var err error
+	for _, f := range frames {
+		if err = t.writeLocked(f.kind, f.id, f.payload); err != nil {
+			break
+		}
+	}
+	t.wl.Unlock()
+
+	if err != nil {
+		t.shutdown()
+		return err
+	}
+
+	t.framesOut.Add(uint64(len(frames)))
+	t.txBytes.Add(total)
 	t.lastTx.Store(time.Now().UnixNano())
 	return nil
 }
 
 func (t *tunnel) writeLocked(kind byte, id uint32, payload []byte) error {
-	if err := t.ws.SetWriteDeadline(time.Now().Add(t.app.cfg.tunnelWriteTimeout)); err != nil {
-		return err
+	// Refresh the write deadline at most once a second: the timeout is
+	// 10 s, so a deadline set up to 1 s ago still leaves >=9 s. Saves a
+	// syscall-path call on every frame of a busy tunnel.
+	now := time.Now()
+	if now.UnixNano()-t.writeDeadlineAt.Load() >= int64(time.Second) {
+		if err := t.ws.SetWriteDeadline(now.Add(t.app.cfg.tunnelWriteTimeout)); err != nil {
+			return err
+		}
+		t.writeDeadlineAt.Store(now.UnixNano())
 	}
 
 	w, err := t.ws.NextWriter(websocket.BinaryMessage)
@@ -1363,16 +1780,35 @@ func (t *tunnel) writeLocked(kind byte, id uint32, payload []byte) error {
 	return err
 }
 
-// openPayload is the OPEN frame payload for a new stream: the transport kind
-// byte, but only for v6 Workers. Older Workers reject a non-empty OPEN, and
-// they would dial the WS origin anyway, so sending the byte only to v6
-// keeps a Go-first rollout working for existing WS clients.
+// openPayload is the v8 OPEN payload: transport kind + Go epoch, so a
+// RESUME after a Go restart can never attach to a recycled stream id.
 func (t *tunnel) openPayload(kind byte) []byte {
-	if t.version != "6" && t.version != "7" {
-		return nil
-	}
+	payload := make([]byte, 9)
+	payload[0] = kind
+	binary.BigEndian.PutUint64(payload[1:9], t.app.epoch)
+	return payload
+}
 
-	return []byte{kind}
+// Pooled upload read buffers for the XHTTP stream-up pump (xhttp.go):
+// one 128 KiB buffer per active upload instead of a fresh 32 KiB
+// allocation, and reads large enough to fill a 128 KiB tunnel frame.
+var uploadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, streamUpReadBufSize)
+		return &b
+	},
+}
+
+func getUploadBuf() []byte {
+	return *uploadBufPool.Get().(*[]byte)
+}
+
+func putUploadBuf(b []byte) {
+	if cap(b) != streamUpReadBufSize {
+		return
+	}
+	b = b[:streamUpReadBufSize]
+	uploadBufPool.Put(&b)
 }
 
 func (t *tunnel) addStream(ws *websocket.Conn, id uint32, transport byte) *stream {
@@ -1399,98 +1835,539 @@ func (t *tunnel) addStream(ws *websocket.Conn, id uint32, transport byte) *strea
 		done:      make(chan struct{}),
 		notify:    make(chan struct{}, 1),
 		upWake:    make(chan struct{}, 1),
-		window:    initialWindow,
+		cur:       t,
 	}
+	s.window.Store(initialWindow)
+	s.lastDeliverAt.Store(time.Now().UnixNano())
 
 	t.streams[id] = s
+	t.app.smu.Lock()
+	t.app.streams[id] = s
+	t.app.smu.Unlock()
 	return s
 }
 
 // closeStream aborts a stream right now; queued data is discarded. Use it for
 // local failures (user gone, queue exhausted, write error). Remote closes go
-// through remoteClose, which flushes first.
-func (t *tunnel) closeStream(id uint32, notify bool) {
-	t.mu.Lock()
-
-	s := t.streams[id]
-	if s != nil {
-		delete(t.streams, id)
-	}
-
-	t.mu.Unlock()
-
-	// Unknown or already-closed streams never produce another CLOSE.
-	if s == nil {
+// through remoteClose, which flushes first. First caller wins; a closed
+// stream is unregistered and can never be resumed/resurrected.
+func (a *application) closeStream(s *stream, notify bool) {
+	if s == nil || !s.closedFlag.CompareAndSwap(false, true) {
 		return
 	}
-
-	s.abortQueue(t.app)
+	cur := s.curTunnel()
+	a.unregisterStream(s)
+	s.releaseRing()
+	s.abortQueue(a)
 	s.stop()
-
-	if notify {
-		_ = t.write(frameClose, id, nil)
+	if notify && cur != nil {
+		_ = cur.write(frameClose, s.id, nil)
 	}
 }
 
-// remoteClose handles a CLOSE from the Worker. It is never echoed back, and
-// data that arrived before it is still delivered.
-func (t *tunnel) remoteClose(id uint32) {
-	t.mu.Lock()
-	s := t.streams[id]
-	if s != nil {
-		delete(t.streams, id)
+func (t *tunnel) closeStream(id uint32, notify bool) {
+	if s := t.app.lookupStream(id); s != nil {
+		t.app.closeStream(s, notify)
 	}
-	t.mu.Unlock()
+}
 
+// failStream closes a stream honestly after the resume window expires:
+// download data already received still drains to the user, then the
+// socket closes. Upload pumps see closedFlag and stop.
+func (a *application) failStream(s *stream) {
+	if !s.closedFlag.CompareAndSwap(false, true) {
+		return
+	}
+	a.unregisterStream(s)
+	s.releaseRing()
+	s.remoteClosed.Store(true)
+	s.markClosing()
+	s.wake()
+	select {
+	case s.upWake <- struct{}{}:
+	default:
+	}
+}
+
+// remoteClose handles a CLOSE from the Node module. It is never echoed
+// back, data that arrived before it is still delivered, and the stream
+// is never resumed afterwards.
+func (t *tunnel) remoteClose(id uint32) {
+	s := t.app.lookupStream(id)
 	if s == nil {
 		t.unknownCloses.Add(1)
 		return
 	}
-
+	if cur := s.curTunnel(); cur != nil && cur != t {
+		t.unknownCloses.Add(1) // stale tunnel: stream already migrated
+		return
+	}
+	if !s.closedFlag.CompareAndSwap(false, true) {
+		return
+	}
+	t.app.unregisterStream(s)
+	s.releaseRing()
 	t.drainStream(s)
 }
 
-// enqueue never blocks on the user: a slow user must not stall the shared
-// tunnel reader. (It may write to disk, which is far faster than any network.)
-func (t *tunnel) enqueue(id uint32, payload []byte) {
-	if len(payload) == 0 {
+// releaseRing frees replay-ring accounting (idempotent).
+func (s *stream) releaseRing() {
+	s.tmu.Lock()
+	if s.upRingBytes > 0 {
+		s.app.replayHeld.Add(-s.upRingBytes)
+		s.upRingBytes = 0
+	}
+	s.upRing = nil
+	s.upRingHead = 0
+	s.downReorder = nil
+	s.downReorderBytes = 0
+	s.tmu.Unlock()
+}
+
+// trimUpRingLocked drops ring chunks fully below ack. Caller holds tmu.
+func (s *stream) trimUpRingLocked(ack int64) {
+	if ack <= s.upAcked {
 		return
 	}
+	s.upAcked = ack
+	for s.upRingHead < len(s.upRing) {
+		c := &s.upRing[s.upRingHead]
+		end := c.off + int64(len(c.data))
+		if end <= ack {
+			s.upRingBytes -= int64(len(c.data))
+			s.app.replayHeld.Add(-int64(len(c.data)))
+			s.upRing[s.upRingHead] = ringChunk{}
+			s.upRingHead++
+		} else if c.off < ack {
+			cut := ack - c.off
+			c.data = c.data[cut:]
+			c.off = ack
+			s.upRingBytes -= cut
+			s.app.replayHeld.Add(-cut)
+			break
+		} else {
+			break
+		}
+	}
+	if s.upRingHead > 256 && s.upRingHead*2 > len(s.upRing) {
+		s.upRing = append([]ringChunk(nil), s.upRing[s.upRingHead:]...)
+		s.upRingHead = 0
+	}
+	if s.upRingHead == len(s.upRing) {
+		s.upRing = nil
+		s.upRingHead = 0
+	}
+}
+
+func (s *stream) trimUpRing(ack int64) {
+	s.tmu.Lock()
+	s.trimUpRingLocked(ack)
+	s.tmu.Unlock()
+	select {
+	case s.upWake <- struct{}{}:
+	default:
+	}
+}
+
+// sendUpload appends one upload chunk to the replay ring (bounded per
+// stream and globally; blocks with backpressure instead of dropping)
+// and writes it on the current tunnel. While orphaned/resuming it only
+// rings the chunk: replay/flushUnsent delivers it after RESUME, so a
+// tunnel death no longer kills the upload. False = stream ending.
+func (s *stream) sendUpload(chunk []byte) bool {
+	a := s.app
+	n := int64(len(chunk))
+	lastProgress := time.Now()
+	var lastRing int64 = -1
+	for {
+		if s.closedFlag.Load() {
+			return false
+		}
+		s.tmu.Lock()
+		if s.upRingBytes+n <= a.cfg.replayStreamCap &&
+			a.replayHeld.Load()+n <= a.cfg.replayGlobalCap {
+			data := make([]byte, n)
+			copy(data, chunk)
+			off := s.upNextOff
+			s.upNextOff += n
+			s.upRing = append(s.upRing, ringChunk{off: off, data: data})
+			s.upRingBytes += n
+			a.replayHeld.Add(n)
+			cur, resuming := s.cur, s.resuming
+			s.tmu.Unlock()
+
+			s.upInflight.Add(n)
+			s.upSent.Add(n)
+			s.upAt.Store(time.Now().UnixNano())
+			if cur == nil || resuming {
+				return true
+			}
+			s.writeRingChunk(cur, off)
+			return !s.closedFlag.Load()
+		}
+		ring := s.upRingBytes
+		orphan := s.cur == nil || s.resuming
+		s.tmu.Unlock()
+		if ring != lastRing {
+			lastRing = ring
+			lastProgress = time.Now()
+		} else if !orphan && time.Since(lastProgress) > a.cfg.upStallTimeout {
+			a.upStalls.Add(1)
+			a.event("stream %d: replay ring full, no ACK progress for %s, closing it", s.id, a.cfg.upStallTimeout)
+			return false
+		}
+		select {
+		case <-s.done:
+			return false
+		case <-s.upWake:
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// writeRingChunk writes one ring chunk as DATA with its offset.
+func (s *stream) writeRingChunk(t *tunnel, off int64) bool {
+	s.tmu.Lock()
+	var data []byte
+	for i := s.upRingHead; i < len(s.upRing); i++ {
+		if s.upRing[i].off == off {
+			data = s.upRing[i].data
+			break
+		}
+	}
+	s.tmu.Unlock()
+	if data == nil {
+		return true // already acked/trimmed
+	}
+	payload := make([]byte, 8+len(data))
+	binary.BigEndian.PutUint64(payload[:8], uint64(off))
+	copy(payload[8:], data)
+	young := s.upSent.Load() <= youngBytes
+	if err := t.writeP(young, frameData, s.id, payload); err != nil {
+		return false // tunnel shutdown orphans the stream; replay resends
+	}
+	s.tmu.Lock()
+	for i := s.upRingHead; i < len(s.upRing); i++ {
+		if s.upRing[i].off == off {
+			s.upRing[i].sent = true
+			break
+		}
+	}
+	s.tmu.Unlock()
+	return true
+}
+
+// flushUnsent writes ring chunks never yet written (appended while
+// orphaned/resuming, after the replay snapshot was taken).
+func (s *stream) flushUnsent() {
+	s.tmu.Lock()
+	cur, resuming := s.cur, s.resuming
+	var offs []int64
+	for i := s.upRingHead; i < len(s.upRing); i++ {
+		if !s.upRing[i].sent {
+			offs = append(offs, s.upRing[i].off)
+		}
+	}
+	s.tmu.Unlock()
+	if cur == nil || resuming {
+		return
+	}
+	for _, off := range offs {
+		if !s.writeRingChunk(cur, off) {
+			return
+		}
+	}
+}
+
+// maybeAckDown sends the cumulative download ACK (batched; tail via sweep).
+func (s *stream) maybeAckDown(force bool) {
+	s.tmu.Lock()
+	owed := s.downExpected - s.downAckSent
+	if owed <= 0 {
+		s.tmu.Unlock()
+		return
+	}
+	if !force && owed < 64*1024 {
+		if s.downAckDirtyAt.IsZero() {
+			s.downAckDirtyAt = time.Now()
+		}
+		s.tmu.Unlock()
+		return
+	}
+	cur, expected := s.cur, s.downExpected
+	s.tmu.Unlock()
+	if cur == nil || cur.ws == nil {
+		return
+	}
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], uint64(expected))
+	if err := cur.write(frameAck, s.id, b[:]); err == nil {
+		s.tmu.Lock()
+		if expected > s.downAckSent {
+			s.downAckSent = expected
+		}
+		s.downAckDirtyAt = time.Time{}
+		s.tmu.Unlock()
+		s.app.ackFrames.Add(1)
+	}
+}
+
+// migrateStream attaches an orphaned stream to the best tunnel and
+// sends RESUME with our contiguous download offset.
+func (a *application) migrateStream(s *stream) bool {
+	t := a.pickTunnel()
+	if t == nil {
+		return false
+	}
+	s.tmu.Lock()
+	if s.closedFlag.Load() || s.remoteClosed.Load() {
+		s.tmu.Unlock()
+		return false
+	}
+	if prev := s.cur; prev != nil && prev != t {
+		prev.mu.Lock()
+		if prev.streams[s.id] == s {
+			delete(prev.streams, s.id)
+		}
+		prev.mu.Unlock()
+	}
+	s.resumeGen++
+	gen := s.resumeGen
+	s.resuming = true
+	s.resumeSentAt = time.Now()
+	s.cur = t
+	// Credit reset: WINDOW frames may have died with the old tunnel.
+	// Node resets its credit on RESUME receipt; replay is exempt.
+	s.window.Store(initialWindow)
+	s.creditPending.Store(0)
+	downExpected := s.downExpected
+	s.tmu.Unlock()
+
+	payload := make([]byte, 22)
+	binary.BigEndian.PutUint64(payload[0:8], a.epoch)
+	binary.BigEndian.PutUint64(payload[8:16], uint64(downExpected))
+	binary.BigEndian.PutUint32(payload[16:20], gen)
+	payload[20] = 0
+	payload[21] = s.transport
+	if err := t.write(frameResume, s.id, payload); err != nil {
+		s.tmu.Lock()
+		if s.cur == t {
+			s.cur = nil
+		}
+		s.resuming = false
+		s.tmu.Unlock()
+		return false
+	}
+	return true
+}
+
+// handleResumeAck completes migration: trim upload ring to Node's
+// contiguous offset, replay the rest, reset upload credit accounting.
+func (a *application) handleResumeAck(t *tunnel, id uint32, payload []byte) {
+	epoch := binary.BigEndian.Uint64(payload[0:8])
+	recvContig := int64(binary.BigEndian.Uint64(payload[8:16]))
+	gen := binary.BigEndian.Uint32(payload[16:20])
+	flags := payload[20]
+	s := a.lookupStream(id)
+	if s == nil || epoch != a.epoch || flags&resumeFlagAck == 0 {
+		a.resumeFailures.Add(1)
+		_ = t.write(frameClose, id, nil)
+		return
+	}
+	s.tmu.Lock()
+	if s.closedFlag.Load() || s.remoteClosed.Load() || gen != s.resumeGen {
+		s.tmu.Unlock()
+		_ = t.write(frameClose, id, nil)
+		return
+	}
+	s.cur = t
+	s.resuming = false
+	s.orphanSince = time.Time{}
+	s.trimUpRingLocked(recvContig)
+	var replay []ringChunk
+	for i := s.upRingHead; i < len(s.upRing); i++ {
+		replay = append(replay, s.upRing[i])
+	}
+	s.tmu.Unlock()
 
 	t.mu.Lock()
-	s := t.streams[id]
+	t.streams[id] = s
 	t.mu.Unlock()
 
-	if s == nil {
-		return
+	s.upInflight.Store(0) // credit reset; replay exempt, ring-bounded
+	var replayed int64
+	for _, c := range replay {
+		if s.writeRingChunk(t, c.off) {
+			replayed += int64(len(c.data))
+		}
 	}
-
-	queued, overflow := s.push(t.app, payload)
-
-	if overflow {
-		ram, disk := s.queuedBytes()
-		t.app.overflowCloses.Add(1)
-		t.app.event(
-			"stream %d closed: RAM and disk queues are full (stream holds %d MB RAM, %d MB disk; disk used %d MB of %d MB)",
-			id, ram>>20, disk>>20,
-			t.app.spillUsed()>>20, t.app.cfg.spillMax>>20,
-		)
-		t.closeStream(id, true)
-		return
+	a.resumes.Add(1)
+	a.replayBytes.Add(uint64(replayed))
+	s.flushUnsent()
+	if flags&resumeFlagReady != 0 {
+		s.readyOnce.Do(func() {
+			close(s.ready)
+			a.readyHist.observe(time.Since(s.opened))
+		})
 	}
-
-	if !queued {
-		return
-	}
-
-	s.recvTotal.Add(int64(len(payload)))
-	s.recvAt.Store(time.Now().UnixNano())
 	s.wake()
+	select {
+	case s.upWake <- struct{}{}:
+	default:
+	}
+}
 
+// resumeLoop migrates orphans, expires the resume window, flushes tail
+// ACKs and runs the download stall guard.
+func (a *application) resumeLoop() {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for now := range tick.C {
+		a.smu.Lock()
+		list := make([]*stream, 0, len(a.streams))
+		for _, s := range a.streams {
+			list = append(list, s)
+		}
+		a.smu.Unlock()
+
+		for _, s := range list {
+			if s.closedFlag.Load() || s.remoteClosed.Load() {
+				continue
+			}
+			s.tmu.Lock()
+			orphan := s.cur == nil
+			resuming := s.resuming
+			orphanSince := s.orphanSince
+			resumeSentAt := s.resumeSentAt
+			ackDirty := s.downAckDirtyAt
+			s.tmu.Unlock()
+
+			if orphan || resuming {
+				if !orphanSince.IsZero() && now.Sub(orphanSince) > a.cfg.resumeWindow {
+					a.resumeFailures.Add(1)
+					a.event("stream %d: no resume within %s, closing honestly", s.id, a.cfg.resumeWindow)
+					a.failStream(s)
+					continue
+				}
+				if orphan {
+					a.migrateStream(s)
+				} else if now.Sub(resumeSentAt) > 5*time.Second {
+					// RESUME unanswered: retry on the best tunnel.
+					s.tmu.Lock()
+					s.cur = nil
+					s.resuming = false
+					s.tmu.Unlock()
+					a.migrateStream(s)
+				}
+			}
+			if !ackDirty.IsZero() && now.Sub(ackDirty) >= 50*time.Millisecond {
+				s.maybeAckDown(true)
+			}
+			// Stall guard: queued download, zero delivery progress.
+			ram, disk := s.queuedBytes()
+			if ram+disk >= a.cfg.stallBacklog &&
+				now.UnixNano()-s.lastDeliverAt.Load() > a.cfg.stallTimeout.Nanoseconds() &&
+				s.queueSince.Load() != 0 &&
+				now.UnixNano()-s.queueSince.Load() > a.cfg.stallTimeout.Nanoseconds() {
+				a.stallCuts.Add(1)
+				a.event("stream %d: stall guard cut (user not reading, %d KB queued)", s.id, (ram+disk)>>10)
+				a.closeStream(s, true)
+			}
+		}
+	}
+}
+
+// enqueue never blocks on the user: a slow user must not stall the shared
+// tunnel reader. v8: payload is offset u64 + bytes; duplicates are
+// dropped, out-of-order chunks held in a bounded reorder buffer, only
+// contiguous bytes reach the download queue.
+func (t *tunnel) enqueue(id uint32, payload []byte) {
+	if len(payload) <= 8 {
+		return
+	}
+	off := int64(binary.BigEndian.Uint64(payload[:8]))
+	data := payload[8:]
+
+	s := t.app.lookupStream(id)
+	if s == nil || s.curTunnel() != t {
+		return // unknown or stale tunnel (already migrated): replay covers it
+	}
+
+	var deliver [][]byte
+	s.tmu.Lock()
+	end := off + int64(len(data))
+	switch {
+	case end <= s.downExpected:
+		t.app.dedupBytes.Add(uint64(len(data)))
+	case off > s.downExpected:
+		if s.downReorder == nil {
+			s.downReorder = make(map[int64][]byte)
+		}
+		if _, dup := s.downReorder[off]; dup {
+			t.app.dedupBytes.Add(uint64(len(data)))
+		} else if s.downReorderBytes+int64(len(data)) > t.app.cfg.replayStreamCap {
+			s.tmu.Unlock()
+			t.app.resumeFailures.Add(1)
+			t.app.event("stream %d: reorder gap too large, closing honestly", id)
+			t.app.closeStream(s, true)
+			return
+		} else {
+			cp := make([]byte, len(data))
+			copy(cp, data)
+			s.downReorder[off] = cp
+			s.downReorderBytes += int64(len(data))
+		}
+	default:
+		curOff, cur := off, data
+		for {
+			if curOff < s.downExpected {
+				cut := s.downExpected - curOff
+				t.app.dedupBytes.Add(uint64(cut))
+				cur = cur[cut:]
+				curOff = s.downExpected
+			}
+			if len(cur) > 0 {
+				deliver = append(deliver, cur)
+				s.downExpected += int64(len(cur))
+			}
+			next, ok := s.downReorder[s.downExpected]
+			if !ok {
+				break
+			}
+			delete(s.downReorder, s.downExpected)
+			s.downReorderBytes -= int64(len(next))
+			curOff = s.downExpected
+			cur = next
+		}
+	}
+	s.tmu.Unlock()
+
+	for _, chunk := range deliver {
+		queued, overflow := s.push(t.app, chunk)
+		if overflow {
+			ram, disk := s.queuedBytes()
+			t.app.overflowCloses.Add(1)
+			t.app.event(
+				"stream %d closed: RAM and disk queues are full (stream holds %d MB RAM, %d MB disk; disk used %d MB of %d MB)",
+				id, ram>>20, disk>>20,
+				t.app.spillUsed()>>20, t.app.cfg.spillMax>>20,
+			)
+			t.app.closeStream(s, true)
+			return
+		}
+		if !queued {
+			continue
+		}
+		s.recvTotal.Add(int64(len(chunk)))
+		s.recvAt.Store(time.Now().UnixNano())
+		s.queueSince.CompareAndSwap(0, time.Now().UnixNano())
+		s.wake()
+	}
+	if len(deliver) > 0 {
+		s.maybeAckDown(false)
+	}
 	// Credit is returned on delivery to the user only (userWriter /
-	// downloadLoop), for every stream. Crediting on enqueue let the Worker
-	// dump a full window per stream into our queues ahead of small objects,
-	// and double-credited bytes that arrived before the FLAGS frame.
+	// downloadLoop), for every stream.
 }
 
 func (a *application) spillUsed() int64 {
@@ -1500,20 +2377,33 @@ func (a *application) spillUsed() int64 {
 	return a.spill.used.Load()
 }
 
-// addCredit records bytes that can be granted back to the Worker. Grants are
-// sent by creditLoop in coalesced WINDOW frames.
-func (t *tunnel) addCredit(s *stream, n int) {
-	if !t.flow || n <= 0 {
+// addCredit records bytes delivered to the user that can be granted
+// back to the Node module. Grants are sent by the current tunnel's
+// creditLoop in coalesced WINDOW frames; while orphaned the pending
+// credit is reset by the resume exchange instead.
+func (s *stream) addCredit(n int) {
+	t := s.curTunnel()
+	if t == nil || !t.flow || n <= 0 {
+		if n > 0 {
+			s.creditPending.Add(int64(n))
+		}
 		return
 	}
 
 	after := s.creditPending.Add(int64(n))
 
-	// Grant immediately only while the stream is young (startup latency) or
-	// a full batch is pending; otherwise the 5 ms creditLoop tick coalesces.
-	// Granting every delivered fragment produced ~83k WINDOW frames in 2 h,
-	// each jumping the upload queue at high priority.
-	if s.recvTotal.Load() < 256*1024 || after >= creditThreshold {
+	// Grant immediately only while the stream is young (startup latency)
+	// or a full adaptive batch is pending; otherwise the creditLoop
+	// tail flush grants within 25 ms. r15: the threshold is the batch
+	// itself - before, a fixed 64 KiB trigger made any larger batch
+	// unreachable, and the 5 ms tail flush granted whatever was pending
+	// anyway (~200 WINDOW/s/stream at high priority).
+	batch := t.creditBatch.Load()
+	if batch < creditThreshold {
+		batch = creditThreshold
+	}
+
+	if s.recvTotal.Load() < 256*1024 || after >= batch {
 		if s.creditQueued.CompareAndSwap(false, true) {
 			t.cmu.Lock()
 			t.cready = append(t.cready, s)
@@ -1523,23 +2413,6 @@ func (t *tunnel) addCredit(s *stream, n int) {
 			case t.cwake <- struct{}{}:
 			default:
 			}
-		}
-		return
-	}
-
-	batch := t.creditBatch.Load()
-	if batch <= 0 {
-		batch = creditThreshold
-	}
-
-	if after-int64(n) < batch && after >= batch {
-		t.cmu.Lock()
-		t.cready = append(t.cready, s)
-		t.cmu.Unlock()
-
-		select {
-		case t.cwake <- struct{}{}:
-		default:
 		}
 	}
 }
@@ -1570,23 +2443,24 @@ func (t *tunnel) sampleRate(now time.Time) {
 	t.creditBatch.Store(creditBatchFor(t.rate))
 }
 
-// creditBatchFor is the adaptive credit grant batch: about 25 ms of what
-// the tunnel currently carries, clamped to [64 KB, 256 KB]. With a 1 MB
-// window a 64 KB batch cannot stall a download, and it cuts WINDOW frames
-// roughly 4x versus the old 16 KB floor.
+// creditBatchFor is the adaptive credit grant batch: about 40 ms of what
+// the tunnel currently carries, clamped to [64 KiB, 512 KiB]. The window
+// is at least 256 KiB and autotunes to ~1.5 RTT of rate, so a 40 ms
+// batch (under half an RTT at 90 ms) cannot stall a download, and at
+// high rate it cuts WINDOW frames ~2x versus the old 25 ms/256 KiB cap.
 func creditBatchFor(rate float64) int64 {
 	if rate <= 0 {
 		return creditThreshold
 	}
 
-	v := int64(rate * 0.025)
+	v := int64(rate * 0.040)
 
 	if v < creditThreshold {
 		return creditThreshold
 	}
 
-	if v > 256*1024 {
-		return 256 * 1024
+	if v > 512*1024 {
+		return 512 * 1024
 	}
 
 	return v
@@ -1596,16 +2470,39 @@ func creditBatchFor(rate float64) int64 {
 // small chunks interleave better and requeue faster under loss; large
 // chunks amortize framing when the path is clean and fast.
 func uploadChunkFor(retransPerMin float64, rttMin time.Duration) int64 {
-	// 32 KB cap: a frame holds the shared tunnel write lock for its whole
-	// serialization; 128 KB at 1 MB/s blocked every other stream's OPEN,
-	// credit and small request for ~128 ms.
+	return uploadChunkForPath(retransPerMin, rttMin, 0, 0)
+}
+
+// uploadChunkForPath (r15): up to 128 KiB only when every signal says the
+// path can absorb it - near-zero retransmits, smoothed RTT close to the
+// propagation floor (no standing queue for a big frame to add to), and
+// an ack rate high enough that 128 KiB serializes in ~40 ms or less.
+// Anything else keeps the r14 sizes. uploadChunk() additionally caps
+// this at mixedUploadChunk while interactive/young streams share the
+// tunnel, so a bulk frame never queues ahead of them at 128 KiB.
+func uploadChunkForPath(retransPerMin float64, rttMin, rttSmooth time.Duration, ackRate float64) int64 {
 	switch {
 	case retransPerMin >= 50:
 		return 8 * 1024
 	case retransPerMin >= 10:
 		return 16 * 1024
+	case retransPerMin >= 2:
+		return mixedUploadChunk
+	}
+
+	// Queueing present (or RTT not yet measured): stay at the r14 cap.
+	if rttMin <= 0 || rttSmooth <= 0 ||
+		rttSmooth > rttMin+30*time.Millisecond && rttSmooth > rttMin*7/5 {
+		return mixedUploadChunk
+	}
+
+	switch {
+	case ackRate >= 3*1024*1024:
+		return maxUploadChunk // 128 KiB, <= ~43 ms of ack rate
+	case ackRate >= 1536*1024:
+		return 64 * 1024
 	default:
-		return maxUploadChunk
+		return mixedUploadChunk
 	}
 }
 
@@ -1629,10 +2526,13 @@ func windowFor(rate float64, rttMin time.Duration, bulk int) int64 {
 		base = 800 * time.Millisecond
 	}
 
-	// 1.25 x the propagation RTT + 100 ms: credit takes a little longer than
-	// the bare RTT to cycle (batching, serialization), so with exactly one RTT
-	// the measured rate stays below window/RTT and the window never grows.
-	limit := int64(rate*(1.25*base.Seconds()+0.02)) / int64(bulk)
+	// 1.5 x the propagation RTT + 10 ms (r15; was 1.25x + 20 ms, nearly
+	// the same at 90 ms): credit takes longer than the bare RTT to cycle
+	// (batching, serialization, Node event loop), so with exactly one
+	// RTT the measured rate stays below window/RTT and the window never
+	// grows. Callers pass propRTT, so the 1.5x is headroom over
+	// propagation, not a multiplier on queueing delay.
+	limit := int64(rate*(1.5*base.Seconds()+0.01)) / int64(bulk)
 
 	if limit < minWindow {
 		limit = minWindow
@@ -1657,7 +2557,7 @@ func (t *tunnel) windowLimit(now time.Time) int64 {
 	}
 	t.mu.Unlock()
 
-	return windowFor(t.rate, time.Duration(t.rttNs.Load()), bulk)
+	return windowFor(t.rate, t.propRTT(), bulk)
 }
 
 // isBulk: a stream that is downloading a lot right now.
@@ -1759,13 +2659,28 @@ func (t *tunnel) creditLoop() {
 		case <-tick.C:
 			t.releaseDeferred(time.Now())
 			// Tail flush: a stream whose pending credit never reaches
-			// creditThreshold (download paused with a small fragment left)
-			// must still be granted, or the Worker sits on the last bytes
-			// forever while its credit is zero.
+			// the batch (download paused with a small fragment left)
+			// must still be granted, or the peer sits on the last bytes
+			// forever while its credit is zero. r15 pacing: established
+			// streams flush at most every 25 ms (or at a full batch),
+			// capping WINDOW frames at ~40/s/stream; young streams and
+			// full batches still grant immediately via addCredit.
+			now := time.Now()
+			batch := t.creditBatch.Load()
+			if batch < creditThreshold {
+				batch = creditThreshold
+			}
 			t.mu.Lock()
 			for _, s := range t.streams {
-				if s.creditPending.Load() > 0 && !s.remoteClosed.Load() &&
-					s.creditQueued.CompareAndSwap(false, true) {
+				pending := s.creditPending.Load()
+				if pending <= 0 || s.remoteClosed.Load() {
+					continue
+				}
+				if pending < batch && s.recvTotal.Load() >= 256*1024 &&
+					now.UnixNano()-s.lastGrantAt.Load() < int64(25*time.Millisecond) {
+					continue
+				}
+				if s.creditQueued.CompareAndSwap(false, true) {
 					t.cmu.Lock()
 					t.cready = append(t.cready, s)
 					t.cmu.Unlock()
@@ -1783,6 +2698,11 @@ func (t *tunnel) creditLoop() {
 		t.sampleRate(now)
 		limit := t.windowLimit(now)
 		young := t.hasYoung(now)
+
+		// Grants are collected and written under one prioLock hold
+		// (writeMany); payloads live in this slice until written.
+		grants := make([]frameSpec, 0, len(ready))
+		grantPayloads := make([][4]byte, 0, len(ready))
 
 		for _, s := range ready {
 			s.creditQueued.Store(false)
@@ -1807,13 +2727,16 @@ func (t *tunnel) creditLoop() {
 			// The window follows the tunnel: it grows for a sustained download
 			// on a fast tunnel and shrinks (credit is withheld) when the tunnel
 			// is the bottleneck, so small requests do not queue behind it.
-			if s.window < limit {
-				extra := min64(n, limit-s.window)
-				s.window += extra
+			// r15: growth is 2x the delivered batch (capped at the limit),
+			// so a stream reaches its autotuned window in about half the
+			// round trips; the cap means it can never overshoot the limit.
+			if w := s.window.Load(); w < limit {
+				extra := min64(2*n, limit-w)
+				s.window.Store(w + extra)
 				grant += extra
-			} else if s.window > limit {
-				cut := min64(n, s.window-limit)
-				s.window -= cut
+			} else if w > limit {
+				cut := min64(n, w-limit)
+				s.window.Store(w - cut)
 				grant -= cut
 			}
 
@@ -1821,14 +2744,18 @@ func (t *tunnel) creditLoop() {
 				continue
 			}
 
-			var b [4]byte
+			grantPayloads = append(grantPayloads, [4]byte{})
+			b := &grantPayloads[len(grantPayloads)-1]
 			binary.BigEndian.PutUint32(b[:], uint32(grant))
+			grants = append(grants, frameSpec{kind: frameWindow, id: s.id, payload: b[:]})
+			s.lastGrantAt.Store(now.UnixNano())
+		}
 
-			if err := t.write(frameWindow, s.id, b[:]); err != nil {
+		if len(grants) > 0 {
+			if err := t.writeMany(true, grants); err != nil {
 				return
 			}
-
-			t.app.windowFramesOut.Add(1)
+			t.app.windowFramesOut.Add(uint64(len(grants)))
 		}
 	}
 }
@@ -1880,7 +2807,7 @@ func (t *tunnel) userWriter(s *stream) {
 				time.Now().Add(controlWriteTimeout),
 			)
 			if err != nil {
-				t.closeStream(s.id, true)
+				t.app.closeStream(s, true)
 				s.stop()
 				return
 			}
@@ -1900,7 +2827,7 @@ func (t *tunnel) userWriter(s *stream) {
 
 				if err != nil {
 					log.Printf("stream %d: disk queue error: %v", s.id, err)
-					t.closeStream(s.id, true)
+					a.closeStream(s, true)
 					s.stop()
 					return
 				}
@@ -1916,15 +2843,18 @@ func (t *tunnel) userWriter(s *stream) {
 					}
 
 					if err := writeBatch(s.ws, batch, a.cfg.userWriteTimeout); err != nil {
-						t.closeStream(s.id, true)
+						a.closeStream(s, true)
 						s.stop()
 						return
 					}
+					s.lastDeliverAt.Store(time.Now().UnixNano())
+					s.deliveredTotal.Add(int64(size))
+					if ram, disk := s.queuedBytes(); ram+disk == 0 {
+						s.queueSince.Store(0)
+					}
 
-					// With real backpressure the Worker only gets credit once
-					// the user has the data.
 					if !s.remoteClosed.Load() {
-						t.addCredit(s, size)
+						s.addCredit(size)
 					}
 
 					continue // look again: more data, or finished meanwhile
@@ -2019,16 +2949,42 @@ func (t *tunnel) sampleTCP(now time.Time) {
 	t.tcpPrevAt = now
 
 	t.retransRateMilli.Store(int64(t.retransPerMin * 1000))
-	t.upChunk.Store(uploadChunkFor(t.retransPerMin, time.Duration(t.rttMinNs.Load())))
+	// ackRate is written by sampleAck in this same monitor goroutine.
+	t.upChunk.Store(uploadChunkForPath(
+		t.retransPerMin,
+		time.Duration(t.rttMinNs.Load()),
+		time.Duration(t.rttNs.Load()),
+		t.ackRate,
+	))
 }
 
 // uploadChunk is the current adaptive upload chunk size for this tunnel.
+// r15: the path-sized chunk (up to 128 KiB) is capped back to 32 KiB
+// while the tunnel carries many streams or a young/interactive one, so
+// bulk frames only grow when nothing small is queueing behind them.
 func (t *tunnel) uploadChunk() int64 {
-	if v := t.upChunk.Load(); v > 0 {
+	v := t.upChunk.Load()
+	if v <= 0 {
+		v = mixedUploadChunk
+	}
+	if v <= mixedUploadChunk {
 		return v
 	}
 
-	return maxUploadChunk
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if len(t.streams) > 3 {
+		return mixedUploadChunk
+	}
+	for _, s := range t.streams {
+		if now.Sub(s.opened) < youngAge && s.recvTotal.Load() < youngBytes &&
+			!s.remoteClosed.Load() {
+			return mixedUploadChunk
+		}
+	}
+	return v
 }
 
 // pathDoctor marks a tunnel draining (no new streams; closed once empty)
@@ -2062,25 +3018,35 @@ func (a *application) pathDoctor(now time.Time) {
 	}
 
 	var best time.Duration
+	var bestFeel int64
 	for _, t := range list {
 		p50, _, _, _, n := t.rttStats()
 		if n >= 8 && now.Sub(t.since) >= 5*time.Minute && (best == 0 || p50 < best) {
 			best = p50
+		}
+		feel := loadFeelMs(time.Duration(t.rttNs.Load()), time.Duration(t.rttMinNs.Load()), t.queueBytes(), t.rate)
+		if bestFeel == 0 || feel < bestFeel {
+			bestFeel = feel
 		}
 	}
 	if best < 15*time.Millisecond {
 		return // no trustworthy baseline
 	}
 
+	// r15 thresholds kept, plus r15-final load-feel: the candidate must
+	// also feel far worse than the best tunnel (queue wait + RTT
+	// inflation), not merely ping slower.
 	var worst *tunnel
 	var worstP50 time.Duration
+	var worstFeel int64
 	for _, t := range list {
 		p50, _, _, _, n := t.rttStats()
+		feel := loadFeelMs(time.Duration(t.rttNs.Load()), time.Duration(t.rttMinNs.Load()), t.queueBytes(), t.rate)
 		if n >= 8 && !t.draining.Load() &&
 			now.Sub(t.since) >= 5*time.Minute &&
-			p50 > 200*time.Millisecond && p50 > best+100*time.Millisecond &&
+			doctorShouldDrain(p50.Milliseconds(), best.Milliseconds(), feel, bestFeel, false) &&
 			p50 > worstP50 {
-			worst, worstP50 = t, p50
+			worst, worstP50, worstFeel = t, p50, feel
 		}
 	}
 	if worst == nil {
@@ -2094,14 +3060,17 @@ func (a *application) pathDoctor(now time.Time) {
 		worst.mu.Lock()
 		busy := false
 		for _, st := range worst.streams {
-			if st.upSent.Load() > 256*1024 && st.upAt.Load() > cutoff {
+			// r14 upload guard, extended (r15) to bulk download: both
+			// inflate p50 by queueing, neither proves a bad path.
+			if st.upSent.Load() > 256*1024 && st.upAt.Load() > cutoff ||
+				st.recvTotal.Load() > bulkBytes && st.recvAt.Load() > cutoff {
 				busy = true
 				break
 			}
 		}
 		worst.mu.Unlock()
 		if busy {
-			return
+			return // bulk guard: never drain for queueing bulk itself caused
 		}
 	}
 
@@ -2109,8 +3078,8 @@ func (a *application) pathDoctor(now time.Time) {
 	a.pathRecycles.Add(1)
 	worst.draining.Store(true)
 	a.event(
-		"Tunnel %d: p50 round trip %s vs best %s: draining it (no new streams, closes when empty)",
-		worst.slot, worstP50.Round(time.Millisecond), best.Round(time.Millisecond),
+		"Tunnel %d: p50 round trip %s vs best %s, load-feel %dms vs best %dms: draining it (no new streams, closes when empty)",
+		worst.slot, worstP50.Round(time.Millisecond), best.Round(time.Millisecond), worstFeel, bestFeel,
 	)
 }
 
@@ -2125,7 +3094,7 @@ func (a *application) runPathDoctor() {
 func (t *tunnel) sampleAck(now time.Time) {
 	if t.ackAt.IsZero() {
 		t.ackAt, t.ackPrev = now, t.ackBytes.Load()
-		t.upLimit.Store(initialWindow)
+		t.upLimit.Store(upInitialWindow)
 		return
 	}
 
@@ -2149,15 +3118,78 @@ func (t *tunnel) sampleAck(now time.Time) {
 	}
 	t.mu.Unlock()
 
-	lim := windowFor(t.ackRate, time.Duration(t.rttNs.Load()), bulk)
+	// r15: size directly from ack rate x 1.5 propagation RTT (was
+	// windowFor on queue-inflated smoothed RTT plus a floor workaround).
+	// If the window itself is the cap, ackRate = window/RTT and this
+	// grows the limit 1.5x per sample until the path is the cap.
+	// Refresh the adaptive chunk here too (200 ms cadence, same monitor
+	// goroutine as sampleTCP): waiting for the 5 s TCP sample would keep
+	// a fresh bulk upload at 32 KiB for seconds after the path proves
+	// clean and fast.
+	t.upChunk.Store(uploadChunkForPath(
+		t.retransPerMin,
+		time.Duration(t.rttMinNs.Load()),
+		time.Duration(t.rttNs.Load()),
+		t.ackRate,
+	))
+
+	if bulk == 0 || t.ackRate <= 0 {
+		// Idle/app-limited: decay the gate toward the starting window
+		// instead of collapsing to the floor or keeping a stale peak.
+		if cur := t.upLimit.Load(); cur != upInitialWindow {
+			next := cur * 3 / 4
+			if cur < upInitialWindow || next < upInitialWindow {
+				next = upInitialWindow
+			}
+			t.upLimit.Store(next)
+		}
+		return
+	}
+	prop := t.propRTT()
+	if prop <= 0 {
+		prop = 200 * time.Millisecond
+	}
+	if prop > 800*time.Millisecond {
+		prop = 800 * time.Millisecond
+	}
+	lim := int64(t.ackRate*(1.5*prop.Seconds()+0.01)) / int64(bulk)
 	if lim < upMinWindow {
 		lim = upMinWindow
 	}
-	// windowFor floors at minWindow (download); allow upload below it:
-	if raw := int64(t.ackRate * (1.25*time.Duration(t.rttNs.Load()).Seconds() + 0.02)); bulk > 0 && raw/int64(bulk) >= upMinWindow && raw/int64(bulk) < lim {
-		lim = raw / int64(bulk)
-	}
 	t.upLimit.Store(min64(lim, upMaxWindow))
+}
+
+// sampleFrameRate updates frames/s in/out (health), sampled with TCP stats.
+func (t *tunnel) sampleFrameRate(now time.Time) {
+	in, out := t.framesIn.Load(), t.framesOut.Load()
+	if !t.fpsPrevAt.IsZero() {
+		if dt := now.Sub(t.fpsPrevAt).Seconds(); dt > 0 {
+			t.framesInPerSecMilli.Store(int64(float64(in-t.fpsPrevIn) / dt * 1000))
+			t.framesOutPerSecMilli.Store(int64(float64(out-t.fpsPrevOut) / dt * 1000))
+		}
+	}
+	t.fpsPrevIn, t.fpsPrevOut, t.fpsPrevAt = in, out, now
+}
+
+// tuneConnBuffers applies explicit TCP socket settings via *net.TCPConn,
+// on top of tuneTCP's setsockopt tuning (NoDelay/BBR/lowat). Note:
+// SetReadBuffer/SetWriteBuffer pin SO_RCVBUF/SO_SNDBUF and disable
+// kernel autotuning for that socket, so sizes are set generously for
+// the ~90 ms path (1 MiB tunnel ~ 93 Mbit/s of BDP headroom).
+func tuneConnBuffers(c net.Conn, readBuf, writeBuf int) {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	_ = tc.SetNoDelay(true)
+	_ = tc.SetKeepAlive(true)
+	_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	if readBuf > 0 {
+		_ = tc.SetReadBuffer(readBuf)
+	}
+	if writeBuf > 0 {
+		_ = tc.SetWriteBuffer(writeBuf)
+	}
 }
 
 // monitor pings the Worker, keeps the socket warm, measures the tunnel and
@@ -2202,6 +3234,7 @@ func (t *tunnel) monitor() {
 			if now.Sub(lastTCP) >= 5*time.Second {
 				lastTCP = now
 				t.sampleTCP(now)
+				t.sampleFrameRate(now)
 			}
 
 			if now.Sub(lastPing) >= t.app.cfg.appPingEvery {
@@ -2228,41 +3261,45 @@ func (t *tunnel) monitor() {
 // waitUpload blocks while this stream already has as much upload data in
 // flight as the tunnel should carry for it. Not reading from the phone in the
 // meantime slows it down with ordinary TCP backpressure.
-func (s *stream) waitUpload(t *tunnel) bool {
-	if !t.upFlow || s.upInflight.Load() < t.upLimit.Load() {
-		return true
-	}
-
-	// Stall = zero credit progress for upStallTimeout, not an absolute cap:
-	// a slow-but-progressing upload must not be killed mid-flight.
+func (s *stream) waitUpload() bool {
 	lastProgress := time.Now()
 	lastInflight := s.upInflight.Load()
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 
-	for s.upInflight.Load() >= t.upLimit.Load() {
+	for {
+		if s.closedFlag.Load() {
+			return false
+		}
+		t := s.curTunnel()
+		if t != nil && (!t.upFlow || s.upInflight.Load() < t.upLimit.Load()) {
+			return true
+		}
+		// Orphaned/resuming: wait for migration; the stall clock is
+		// paused (resumeLoop enforces the resume window instead).
 		select {
 		case <-s.upWake:
 		case <-s.done:
 			return false
-		case <-t.done:
-			return false
 		case <-tick.C:
+		}
+		if t == nil {
+			lastProgress = time.Now()
+			lastInflight = s.upInflight.Load()
+			continue
 		}
 		if cur := s.upInflight.Load(); cur < lastInflight {
 			lastInflight = cur
 			lastProgress = time.Now()
-		} else if time.Since(lastProgress) > t.app.cfg.upStallTimeout {
-			t.app.upStalls.Add(1)
-			t.app.event(
+		} else if time.Since(lastProgress) > s.app.cfg.upStallTimeout {
+			s.app.upStalls.Add(1)
+			s.app.event(
 				"stream %d on tunnel %d: no upload credit progress for %s, closing it",
-				s.id, t.slot, t.app.cfg.upStallTimeout,
+				s.id, t.slot, s.app.cfg.upStallTimeout,
 			)
 			return false
 		}
 	}
-
-	return true
 }
 
 // sendPing sends a timestamped application ping. pingSent keeps the oldest
@@ -2349,20 +3386,24 @@ func (t *tunnel) run() error {
 			t.enqueue(id, payload)
 
 		case frameFlags:
-			t.mu.Lock()
-			s := t.streams[id]
-			t.mu.Unlock()
+			s := t.app.lookupStream(id)
 
-			if s != nil && payload[0]&flagBackpressure != 0 && !s.bp.Swap(true) {
+			if s != nil && s.curTunnel() == t && payload[0]&flagBackpressure != 0 && !s.bp.Swap(true) {
 				t.app.bpStreams.Add(1)
 			}
 
-		case frameReady:
-			t.mu.Lock()
-			s := t.streams[id]
-			t.mu.Unlock()
+		case frameAck:
+			if s := t.app.lookupStream(id); s != nil && s.curTunnel() == t {
+				s.trimUpRing(int64(binary.BigEndian.Uint64(payload)))
+			}
 
-			if s != nil {
+		case frameResume:
+			t.app.handleResumeAck(t, id, payload)
+
+		case frameReady:
+			s := t.app.lookupStream(id)
+
+			if s != nil && s.curTunnel() == t {
 				s.readyOnce.Do(func() {
 					close(s.ready)
 					t.app.readyHist.observe(time.Since(s.opened))
@@ -2413,12 +3454,10 @@ func (t *tunnel) run() error {
 			}
 
 		case frameWindow:
-			// Upload credit: the Worker has taken n bytes of this stream.
-			t.mu.Lock()
-			s := t.streams[id]
-			t.mu.Unlock()
+			// Upload credit: the Node module has taken n bytes.
+			s := t.app.lookupStream(id)
 
-			if s != nil {
+			if s != nil && s.curTunnel() == t {
 				n := int64(binary.BigEndian.Uint32(payload))
 				t.ackBytes.Add(n)
 
@@ -2501,17 +3540,17 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	version := r.Header.Get("X-Tunnel-Version")
-	if version != "2" && version != "3" && version != "4" && version != "5" && version != "6" && version != "7" {
+	if version != "8" {
 		http.Error(
 			w,
-			"deploy the matching Worker and Go relay together",
+			"protocol v8: deploy the r15-final Node module and Go relay together",
 			http.StatusConflict,
 		)
 		return
 	}
 
 	slot := 0
-	if version != "2" {
+	{
 		if v := r.Header.Get("X-Tunnel-Slot"); v != "" {
 			n, err := strconv.Atoi(v)
 			if err != nil || n < 0 || n >= maxTunnelSlots {
@@ -2527,6 +3566,8 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tuneConnBuffers(ws.UnderlyingConn(), 1024*1024, 1024*1024)
+
 	// thin=false: thin-stream mode hurts a bulk mux.
 	if bbr, _ := tuneTCP(ws.UnderlyingConn(), 32*1024, false); bbr {
 		a.tuneBBR.Add(1)
@@ -2539,8 +3580,8 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		ws:      ws,
 		slot:    slot,
 		version: version,
-		flow:    version != "2",
-		upFlow:  version == "5" || version == "6" || version == "7",
+		flow:    true,
+		upFlow:  true,
 		wl:      newPrioLock(),
 		since:   time.Now(),
 		done:    make(chan struct{}),
@@ -2548,8 +3589,8 @@ func (a *application) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		cwake:   make(chan struct{}, 1),
 	}
 
-	t.upLimit.Store(initialWindow)
-	t.upChunk.Store(maxUploadChunk)
+	t.upLimit.Store(upInitialWindow)
+	t.upChunk.Store(mixedUploadChunk)
 
 	a.mu.Lock()
 	old := a.tunnels[slot]
@@ -2590,6 +3631,8 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tuneConnBuffers(ws.UnderlyingConn(), 256*1024, 256*1024)
+
 	if bbr, _ := tuneTCP(ws.UnderlyingConn(), 64*1024, false); bbr {
 		a.tuneBBR.Add(1)
 	} else {
@@ -2619,24 +3662,40 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 	a.streamsOpened.Add(1)
 
 	defer s.stop() // runs last: guarantees the socket is closed
-	defer t.closeStream(s.id, true)
+	defer a.closeStream(s, true)
 	go t.userWriter(s)
 
 	// The origin must report READY in time, but we no longer wait for it
 	// before reading the user's first bytes.
-	readyTimer := time.AfterFunc(readyTimeout, func() {
-		select {
-		case <-s.ready:
-		default:
-			a.readyTimeouts.Add(1)
-			t.readyTimeouts.Add(1)
-			s.stop()
-		}
-	})
-	defer readyTimer.Stop()
+	var readyTimer *time.Timer
+	var armReady func()
+	armReady = func() {
+		readyTimer = time.AfterFunc(readyTimeout, func() {
+			select {
+			case <-s.ready:
+			default:
+				if s.isOrphan() {
+					armReady() // resume window governs, not ready timeout
+					return
+				}
+				a.readyTimeouts.Add(1)
+				if cur := s.curTunnel(); cur != nil {
+					cur.readyTimeouts.Add(1)
+				}
+				s.stop()
+			}
+		})
+	}
+	armReady()
+	defer func() { readyTimer.Stop() }()
 
 	if err := t.write(frameOpen, s.id, t.openPayload(transportWS)); err != nil {
-		return
+		// Tunnel died under us: stream orphans and resumeLoop migrates
+		// it, but the origin never got OPEN. Node answers RESUME with
+		// CLOSE for unknown streams, which closes us honestly.
+		if s.closedFlag.Load() {
+			return
+		}
 	}
 
 	preReady := 0
@@ -2690,28 +3749,22 @@ func (a *application) handlePublic(w http.ResponseWriter, r *http.Request) {
 		// Split big uploads so other streams can interleave on the tunnel.
 		for len(data) > 0 {
 			n := len(data)
-			if chunk := t.uploadChunk(); int64(n) > chunk {
-				n = int(chunk)
+			if cur := s.curTunnel(); cur != nil {
+				if chunk := cur.uploadChunk(); int64(n) > chunk {
+					n = int(chunk)
+				}
+			} else if n > mixedUploadChunk {
+				n = mixedUploadChunk
 			}
 
-			// Do not push more upload data into the tunnel than it should
-			// carry for this stream (credit comes back from the Worker).
-			if !s.waitUpload(t) {
+			if !s.waitUpload() {
 				return
 			}
-
-			// The first bytes of every stream are high priority: they are the
-			// handshake and the request of a new connection.
-			young := s.upSent.Load() < youngBytes
-
-			s.upInflight.Add(int64(n))
-			s.upSent.Add(int64(n))
-			s.upAt.Store(time.Now().UnixNano())
-
-			if err := t.writeP(young, frameData, s.id, data[:n]); err != nil {
+			// Ring + write on current tunnel; orphaned chunks replay
+			// after RESUME instead of killing the stream.
+			if !s.sendUpload(data[:n]) {
 				return
 			}
-
 			data = data[n:]
 		}
 	}
@@ -2729,7 +3782,7 @@ func (a *application) summary() (tunnels, streams int, ram int64) {
 		streams += t.load()
 	}
 
-	return tunnels, streams, a.ramQueued.Load()
+	return tunnels, a.totalStreams(), a.ramQueued.Load()
 }
 
 func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -2788,11 +3841,34 @@ func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
 				}
 				return creditThreshold
 			})() >> 10,
-			"retransPerMin": float64(t.retransRateMilli.Load()) / 1000,
-			"readyTimeouts": t.readyTimeouts.Load(),
-			"framesIn":      t.framesIn.Load(),
-			"framesOut":     t.framesOut.Load(),
-			"unknownCloses": t.unknownCloses.Load(),
+			"retransPerMin":   float64(t.retransRateMilli.Load()) / 1000,
+			"readyTimeouts":   t.readyTimeouts.Load(),
+			"framesIn":        t.framesIn.Load(),
+			"framesOut":       t.framesOut.Load(),
+			"framesInPerSec":  float64(t.framesInPerSecMilli.Load()) / 1000,
+			"framesOutPerSec": float64(t.framesOutPerSecMilli.Load()) / 1000,
+			"bytesPerFrameIn": func() int64 {
+				if f := t.framesIn.Load(); f > 0 {
+					return t.rxBytes.Load() / int64(f)
+				}
+				return 0
+			}(),
+			"bytesPerFrameOut": func() int64 {
+				if f := t.framesOut.Load(); f > 0 {
+					return t.txBytes.Load() / int64(f)
+				}
+				return 0
+			}(),
+			"queueBytes": t.queueBytes(),
+			"loadFeelMs": loadFeelMs(time.Duration(t.rttNs.Load()), time.Duration(t.rttMinNs.Load()), t.queueBytes(), t.rate),
+			"flapPenaltyMs": func() int64 {
+				if until := a.slotPenaltyUntil[i].Load(); until > time.Now().UnixNano() {
+					return (until - time.Now().UnixNano()) / int64(time.Millisecond)
+				}
+				return 0
+			}(),
+			"chunkSizeBytes": t.uploadChunk(),
+			"unknownCloses":  t.unknownCloses.Load(),
 		})
 	}
 	a.mu.RUnlock()
@@ -2809,7 +3885,7 @@ func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result := map[string]any{
-		"version":            "2r12",
+		"version":            "2r15",
 		"publicWSPath":       a.cfg.publicWSPath,
 		"publicXHTTPPath":    a.cfg.publicXHTTPPath,
 		"xhttpSessions":      a.xhttpSessionCount(),
@@ -2846,6 +3922,25 @@ func (a *application) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"workerKicks":         a.kicks.Load(),
 		"creditDeferrals":     a.creditDeferrals.Load(),
 		"pathRecycles":        a.pathRecycles.Load(),
+		"protocolVersion":     8,
+		"resumes":             a.resumes.Load(),
+		"replayBytes":         a.replayBytes.Load(),
+		"resumeFailures":      a.resumeFailures.Load(),
+		"stallCuts":           a.stallCuts.Load(),
+		"ackFrames":           a.ackFrames.Load(),
+		"dedupBytes":          a.dedupBytes.Load(),
+		"replayHeldBytes":     a.replayHeld.Load(),
+		"orphanStreams": func() int {
+			a.smu.Lock()
+			defer a.smu.Unlock()
+			n := 0
+			for _, st := range a.streams {
+				if st.isOrphan() {
+					n++
+				}
+			}
+			return n
+		}(),
 		"socketTuning": map[string]any{
 			"bbrApplied":         a.tuneBBR.Load(),
 			"bbrNotApplied":      a.tuneNoBBR.Load(),
@@ -3042,6 +4137,18 @@ func loadConfig() {
 		total = mb << 20
 	}
 
+	if ms := envInt("RESUME_WINDOW_MS", 0); ms > 0 {
+		cfg.resumeWindow = time.Duration(ms) * time.Millisecond
+	}
+	if ms := envInt("STALL_TIMEOUT_MS", 0); ms > 0 {
+		cfg.stallTimeout = time.Duration(ms) * time.Millisecond
+	}
+	if kb := envInt("REPLAY_STREAM_KB", 0); kb > 0 {
+		cfg.replayStreamCap = kb << 10
+	}
+	if kb := envInt("REPLAY_GLOBAL_KB", 0); kb > 0 {
+		cfg.replayGlobalCap = kb << 10
+	}
 	cfg.workerStartURL = strings.TrimSpace(os.Getenv("WORKER_START_URL"))
 	cfg.interactiveHold = time.Duration(envInt("INTERACTIVE_HOLD_MS", 0)) * time.Millisecond
 
@@ -3140,6 +4247,9 @@ func main() {
 		// and WS-upgrade handlers re-tune with their own parameters after
 		// this; the setsockopt calls are idempotent.
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			// User/XHTTP sockets; tunnel sockets are re-tuned larger
+			// in handleTunnel after upgrade.
+			tuneConnBuffers(c, 256*1024, 256*1024)
 			tuneTCP(c, 32*1024, false)
 			return context.WithValue(ctx, connCtxKey{}, c)
 		},
@@ -3151,7 +4261,7 @@ func main() {
 	}
 
 	log.Printf(
-		"relay r12 on %s; public WS path %s; public XHTTP path %q; tunnel path %s; max streams %d; queue RAM %d MB (%d MB per stream), disk queue %s",
+		"relay r15-final (protocol v8) on %s; public WS path %s; public XHTTP path %q; tunnel path %s; max streams %d; queue RAM %d MB (%d MB per stream), disk queue %s",
 		server.Addr,
 		cfg.publicWSPath,
 		cfg.publicXHTTPPath,
