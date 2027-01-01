@@ -82,7 +82,7 @@ const (
 	// delivery up to this size (zero added latency: only data already
 	// here is merged). Tiny phone posts otherwise stay tiny frames all
 	// the way to the origin.
-	xhttpCoalesceBytes = 64 * 1024
+	xhttpCoalesceBytes = 128 * 1024 // r15: fill adaptive bulk frames
 )
 
 var errXHTTPNoTunnel = errors.New("tunnel unavailable")
@@ -182,8 +182,8 @@ func (s *xhttpSession) close() {
 	close(s.done)
 	s.app.removeXHTTPSession(s.id, s)
 
-	if s.tunnel != nil && s.stream != nil {
-		s.tunnel.closeStream(s.stream.id, true)
+	if s.stream != nil {
+		s.app.closeStream(s.stream, true)
 	}
 }
 
@@ -254,31 +254,42 @@ func (a *application) startXHTTPSession(ctx context.Context, sess *xhttpSession)
 	st.netConn = connFromContext(ctx)
 	a.xhttpOpened.Add(1)
 
-	if err := t.write(frameOpen, st.id, t.openPayload(transportXHTTP)); err != nil {
-		t.closeStream(st.id, true)
+	if err := t.write(frameOpen, st.id, t.openPayload(transportXHTTP)); err != nil && st.closedFlag.Load() {
 		return err
-	}
+	} // else: orphaned; RESUME to unknown origin stream closes honestly
 
 	// Origin must confirm within readyTimeout (same as the WS path), and a
 	// session whose download side never binds is reaped (Xray: 30 s). Both
 	// timers settle through channels/atomics, so they need no stopping:
 	// after READY / binding they fire into no-ops.
 	go func() {
-		timer := time.NewTimer(readyTimeout)
-		defer timer.Stop()
-
-		select {
-		case <-timer.C:
+		for {
+			timer := time.NewTimer(readyTimeout)
 			select {
+			case <-timer.C:
+				select {
+				case <-st.ready:
+					return
+				case <-sess.done:
+					return
+				default:
+					if st.isOrphan() {
+						continue // resume window governs
+					}
+					a.readyTimeouts.Add(1)
+					if cur := st.curTunnel(); cur != nil {
+						cur.readyTimeouts.Add(1)
+					}
+					sess.close()
+					return
+				}
 			case <-st.ready:
+				timer.Stop()
+				return
 			case <-sess.done:
-			default:
-				a.readyTimeouts.Add(1)
-				t.readyTimeouts.Add(1)
-				sess.close()
+				timer.Stop()
+				return
 			}
-		case <-st.ready:
-		case <-sess.done:
 		}
 	}()
 
@@ -451,7 +462,6 @@ func (a *application) serveXHTTPDownload(w http.ResponseWriter, r *http.Request,
 // stream's queue to the HTTP response, flushing after every batch.
 func (s *xhttpSession) downloadLoop(w io.Writer, flusher http.Flusher, gen uint64) {
 	a := s.app
-	t := s.tunnel
 	st := s.stream
 
 	var batch [][]byte
@@ -509,9 +519,14 @@ func (s *xhttpSession) downloadLoop(w io.Writer, flusher http.Flusher, gen uint6
 					}
 					flusher.Flush()
 					s.getMu.Unlock()
+					st.lastDeliverAt.Store(time.Now().UnixNano())
+					st.deliveredTotal.Add(int64(len(buf)))
+					if ram, disk := st.queuedBytes(); ram+disk == 0 {
+						st.queueSince.Store(0)
+					}
 
 					if !st.remoteClosed.Load() {
-						t.addCredit(st, len(buf))
+						st.addCredit(len(buf))
 					}
 
 					continue
@@ -552,7 +567,7 @@ func (a *application) serveXHTTPStreamUp(w http.ResponseWriter, r *http.Request,
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	a.xhttpStreamUp.Add(1)
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, 128*1024) // r15: stream-up bulk reads
 	for {
 		n, rerr := r.Body.Read(buf)
 		if n > 0 {
@@ -712,12 +727,15 @@ func (s *xhttpSession) uploadPump() {
 // False means the stream is ending and the pump should stop.
 func (s *xhttpSession) deliver(payload []byte) bool {
 	st := s.stream
-	t := s.tunnel
 
 	for len(payload) > 0 {
 		n := len(payload)
-		if chunk := t.uploadChunk(); int64(n) > chunk {
-			n = int(chunk)
+		if cur := st.curTunnel(); cur != nil {
+			if chunk := cur.uploadChunk(); int64(n) > chunk {
+				n = int(chunk)
+			}
+		} else if n > mixedUploadChunk {
+			n = mixedUploadChunk
 		}
 
 		chunk := payload[:n]
@@ -743,17 +761,10 @@ func (s *xhttpSession) deliver(payload []byte) bool {
 			}
 		}
 
-		if !st.waitUpload(t) {
+		if !st.waitUpload() {
 			return false
 		}
-
-		young := st.upSent.Load() < youngBytes
-
-		st.upInflight.Add(int64(n))
-		st.upSent.Add(int64(n))
-		st.upAt.Store(time.Now().UnixNano())
-
-		if err := t.writeP(young, frameData, st.id, chunk); err != nil {
+		if !st.sendUpload(chunk) {
 			return false
 		}
 	}
